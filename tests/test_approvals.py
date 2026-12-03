@@ -1,6 +1,6 @@
 import pytest
 
-from hakiki import Approval, ApprovalRejected, INTACT, Ledger, verify
+from hakiki import INTACT, Approval, ApprovalRejected, Ledger, verify
 
 
 def entries(log_path, keys):

@@ -80,8 +80,8 @@ def test_operator_rewrite_after_checkpoint_is_caught(make_log, keys, log_path, t
     write_lines(log_path, rewritten)
     assert verify(log_path, keys[1]).status == INTACT  # the chain alone cannot tell
     result = verify(log_path, keys[1], cps)
-    assert result.status == INCOMPLETE
-    assert any("does not match entry" in p for p in result.problems)
+    assert result.status == TAMPERED
+    assert any("entry 4 is not the entry checkpoint 1 recorded" in p for p in result.problems)
 
 
 def test_checkpoints_for_a_different_log(make_log, keys, log_path, tmp_path):
@@ -100,3 +100,40 @@ def test_empty_log_is_incomplete(keys, log_path):
     result = verify(log_path, keys[1])
     assert result.status == INCOMPLETE
     assert "no entries" in result.explanation
+
+
+def test_rewritten_history_is_tampered_not_incomplete(keys, log_path, tmp_path):
+    """Cut the log back, reopen it with the same key and write different entries."""
+    cps = tmp_path / "checkpoints.jsonl"
+    ledger = Ledger(log_path, keys[0], checkpoint_every=2, checkpoint_path=cps)
+    for i in range(4):
+        ledger.note(f"original {i}")
+    write_lines(log_path, read_lines(log_path)[:1])
+    again = Ledger(log_path, keys[0])
+    for i in range(6):
+        again.note(f"rewritten {i}")
+
+    assert verify(log_path, keys[1]).status == INTACT  # the chain alone cannot tell
+    result = verify(log_path, keys[1], cps)
+    assert result.status == TAMPERED
+    assert result.exit_code == 1
+    assert any(
+        "entry 2 is not the entry checkpoint 1 recorded" in p and "rewritten after that checkpoint" in p
+        for p in result.problems
+    )
+    assert "genuine" not in result.explanation
+
+
+def test_intact_wording_states_what_was_checked(make_log, keys, log_path, tmp_path):
+    from hakiki import key_id
+
+    cps = tmp_path / "checkpoints.jsonl"
+    ledger = make_log(2)
+    start = f"Every entry carries a valid signature from key {key_id(keys[1])} and the chain is unbroken."
+    plain = verify(log_path, keys[1]).explanation
+    assert plain.startswith(start)
+    assert "Anyone without that key could not have edited, added, removed or reordered entries." in plain
+    assert "would not be detected" in plain
+    assert "genuine" not in plain
+    ledger.checkpoint(cps)
+    assert "matches 1 checkpoint" in verify(log_path, keys[1], cps).explanation

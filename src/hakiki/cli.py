@@ -10,7 +10,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import __version__
+from ._version import __version__
 from .checkpoint import append_checkpoint, make_checkpoint
 from .keys import generate_keypair, load_private_key, load_public_key, save_private_key, save_public_key
 from .report import render

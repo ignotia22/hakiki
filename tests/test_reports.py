@@ -13,7 +13,10 @@ def busy_log(keys, log_path):
     def send_invoice(n):
         return n
 
-    @ledger.tool(requires_approval=True, approver=lambda t, a: Approval("rejected", "sam@example.com", "<b>too big</b>"))
+    def reject(tool, args):
+        return Approval("rejected", "sam@example.com", "<b>too big</b>")
+
+    @ledger.tool(requires_approval=True, approver=reject)
     def refund(amount):
         pass
 
@@ -144,6 +147,42 @@ def test_approved_tool_that_failed(keys, log_path):
 def test_approved_call_with_no_result_recorded(keys, log_path):
     """For example, the process died while the tool was running."""
     ledger = Ledger(log_path, keys[0])
-    ledger._append("approval", {"tool": "export", "args": {}}, approval={"status": "approved", "by": "ops", "reason": ""})
-    ledger._append("tool_call", {"tool": "export", "args": {}}, approval={"status": "approved", "by": "ops", "ref_seq": 0})
+    data = {"tool": "export", "args": {}}
+    ledger._append("approval", data, approval={"status": "approved", "by": "ops", "reason": ""})
+    ledger._append("tool_call", data, approval={"status": "approved", "by": "ops", "ref_seq": 0})
     assert outcomes(log_path, keys) == [("export", "approved", "Tool called (entry 2). No result recorded.")]
+
+
+def test_report_overview_makes_the_report_checkable(busy_log, keys, tmp_path):
+    import hashlib
+
+    import hakiki
+
+    cps = tmp_path / "cps.jsonl"
+    Ledger(busy_log, keys[0]).checkpoint(cps)
+    log_sha = hashlib.sha256(busy_log.read_bytes()).hexdigest()
+    cps_sha = hashlib.sha256(cps.read_bytes()).hexdigest()
+
+    result = verify(busy_log, keys[1], cps)
+    r = build_report(result)
+    overview = dict(r["overview"])
+    assert overview["Hakiki version"] == hakiki.__version__
+    assert overview["Report generated"].endswith(" UTC")
+    assert overview["Log file SHA-256"] == log_sha
+    assert overview["Checkpoints file SHA-256"] == cps_sha
+    assert any("hakiki verify" in line and "summary" in line for line in r["does_not_prove"])
+    for text in (render_html(result), render_markdown(result)):
+        assert log_sha in text and cps_sha in text
+
+    without = dict(build_report(verify(busy_log, keys[1]))["overview"])
+    assert "Checkpoints file SHA-256" not in without
+
+
+def test_report_survives_non_numeric_checkpoint_seq(keys, log_path):
+    ledger = Ledger(log_path, keys[0])
+    ledger.note("x")
+    for bad in ("abc", None, [1], {"a": 1}, 1.5):
+        ledger._append("checkpoint", {"seq": bad, "head_hash": "0" * 64, "file": "c.jsonl"})
+    result = verify(log_path, keys[1])
+    assert "Checkpoint taken" in render_html(result)
+    assert "Checkpoint taken" in render_markdown(result)

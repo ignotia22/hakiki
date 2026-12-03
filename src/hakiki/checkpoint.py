@@ -6,13 +6,11 @@ entries deleted from the end of a log, which the hash chain alone cannot.
 
 from __future__ import annotations
 
-import json
 import os
-from typing import Optional
 
 from cryptography.exceptions import InvalidSignature
 
-from .entry import FORMAT_VERSION, canonical, utc_now
+from .entry import FORMAT_VERSION, canonical, parse_json_line, utc_now
 from .keys import key_id
 
 CHECKPOINT_FIELDS = ("v", "log_id", "seq", "head_hash", "count", "ts", "key_id", "sig")
@@ -33,7 +31,7 @@ def make_checkpoint(log_id: str, seq: int, head_hash: str, private_key) -> dict:
     return cp
 
 
-def checkpoint_problem(cp: dict, public_key) -> Optional[str]:
+def checkpoint_problem(cp: dict, public_key) -> str | None:
     """Return why a checkpoint is invalid, or None if its signature checks out."""
     if not isinstance(cp, dict) or any(f not in cp for f in CHECKPOINT_FIELDS):
         return "is malformed"
@@ -44,7 +42,7 @@ def checkpoint_problem(cp: dict, public_key) -> Optional[str]:
     body = {k: v for k, v in cp.items() if k != "sig"}
     try:
         public_key.verify(bytes.fromhex(cp["sig"]), canonical(body))
-    except (InvalidSignature, ValueError, TypeError):
+    except (InvalidSignature, ValueError, TypeError, RecursionError):
         return "has an invalid signature"
     if cp["count"] != cp["seq"] + 1:
         return "has an inconsistent count"
@@ -58,15 +56,20 @@ def append_checkpoint(cp: dict, path) -> None:
         os.fsync(f.fileno())
 
 
+def parse_checkpoints(data: bytes) -> list:
+    """Parse the bytes of a checkpoints file. Unparseable lines come back as ``None``."""
+    out = []
+    for line in data.splitlines():
+        if not line.strip():
+            continue
+        try:
+            out.append(parse_json_line(line))
+        except ValueError:
+            out.append(None)
+    return out
+
+
 def read_checkpoints(path) -> list:
     """Read a checkpoints file. Unparseable lines come back as ``None``."""
-    out = []
     with open(path, "rb") as f:
-        for line in f:
-            if not line.strip():
-                continue
-            try:
-                out.append(json.loads(line.decode("utf-8")))
-            except (ValueError, UnicodeDecodeError):
-                out.append(None)
-    return out
+        return parse_checkpoints(f.read())

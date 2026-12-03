@@ -4,7 +4,7 @@ import random
 
 from conftest import dump, load, read_lines, write_lines
 
-from hakiki import TAMPERED, INTACT, Ledger, generate_keypair, verify
+from hakiki import INTACT, TAMPERED, Ledger, generate_keypair, verify
 from hakiki.entry import sign_entry
 
 

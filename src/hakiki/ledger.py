@@ -4,18 +4,27 @@ from __future__ import annotations
 
 import functools
 import inspect
-import json
 import math
 import os
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any
 
 from .checkpoint import append_checkpoint, make_checkpoint
-from .entry import FORMAT_VERSION, GENESIS_HASH, canonical, sha256_hex, sign_entry, utc_now
+from .entry import (
+    FORMAT_VERSION,
+    GENESIS_HASH,
+    canonical,
+    parse_json_line,
+    safe_text,
+    sha256_hex,
+    sign_entry,
+    utc_now,
+)
 from .keys import as_private_key, key_id
 
 _MAX_DEPTH = 32
@@ -26,7 +35,7 @@ class Approval:
     """A decision returned by an approver: ``status`` is "approved" or "rejected"."""
 
     status: str
-    by: Optional[str] = None
+    by: str | None = None
     reason: str = ""
 
     def __post_init__(self):
@@ -37,7 +46,7 @@ class Approval:
 class ApprovalRejected(Exception):
     """Raised when a tool that requires approval was rejected or not approved."""
 
-    def __init__(self, tool: str, approval: Optional[Approval] = None):
+    def __init__(self, tool: str, approval: Approval | None = None):
         self.tool = tool
         self.approval = approval
         if approval is None:
@@ -47,6 +56,14 @@ class ApprovalRejected(Exception):
             if approval.reason:
                 detail += f": {approval.reason}"
         super().__init__(f"tool {tool!r} did not run: {detail}")
+
+
+class LogChangedError(RuntimeError):
+    """Raised when the log file was changed by something other than this Ledger."""
+
+
+class AwaitableReturned(TypeError):
+    """Raised when a tool returns an awaitable, which this version cannot record."""
 
 
 class Ledger:
@@ -66,11 +83,11 @@ class Ledger:
         key,
         *,
         agent: str = "agent",
-        model: Optional[str] = None,
-        actor: Optional[str] = None,
+        model: str | None = None,
+        actor: str | None = None,
         capture: str = "hash",
         redact: Iterable[str] = (),
-        checkpoint_every: Optional[int] = None,
+        checkpoint_every: int | None = None,
         checkpoint_path=None,
     ):
         if capture not in ("hash", "full"):
@@ -92,6 +109,7 @@ class Ledger:
         self._since_checkpoint = 0
 
         last = _last_entry(self.path)
+        self._size = _file_size(self.path)
         if last is None:
             self.log_id, self._seq, self._head = str(uuid.uuid4()), -1, GENESIS_HASH
         else:
@@ -101,9 +119,18 @@ class Ledger:
 
     # -- writing ---------------------------------------------------------
 
-    def _append(self, type_: str, data: Any, approval: Optional[dict] = None) -> dict:
+    def _check_unchanged(self) -> None:
+        """Refuse to write if the file is not as this ledger left it."""
+        if _file_size(self.path) != self._size:
+            raise LogChangedError(
+                f"{self.path} was changed by another writer since this ledger last wrote to it; "
+                "refusing to append. Use one Ledger per log file."
+            )
+
+    def _append(self, type_: str, data: Any, approval: dict | None = None) -> dict:
         with self._lock:
-            entry = {
+            self._check_unchanged()
+            entry: dict = {
                 "v": FORMAT_VERSION,
                 "seq": self._seq + 1,
                 "ts": utc_now(),
@@ -118,11 +145,17 @@ class Ledger:
             }
             if approval is not None:
                 entry["approval"] = approval
-            sign_entry(entry, self._key)
+            try:
+                sign_entry(entry, self._key)
+            except UnicodeEncodeError:  # a lone surrogate in a name, reason or label
+                entry = _clean(entry, set())
+                sign_entry(entry, self._key)
+            line = canonical(entry) + b"\n"
             with open(self.path, "ab") as f:
-                f.write(canonical(entry) + b"\n")
+                f.write(line)
                 f.flush()
                 os.fsync(f.fileno())
+            self._size += len(line)
             self._seq, self._head = entry["seq"], entry["hash"]
             if type_ != "checkpoint" and self.checkpoint_every:
                 self._since_checkpoint += 1
@@ -149,6 +182,7 @@ class Ledger:
         if path is None:
             raise ValueError("no checkpoint path: pass one here or to Ledger(checkpoint_path=...)")
         with self._lock:
+            self._check_unchanged()
             if self._seq < 0:
                 raise ValueError("cannot checkpoint an empty log")
             cp = make_checkpoint(self.log_id, self._seq, self._head, self._key)
@@ -164,19 +198,18 @@ class Ledger:
 
     def tool(
         self,
-        fn: Optional[Callable] = None,
+        fn: Callable | None = None,
         *,
-        name: Optional[str] = None,
-        approved_by: Optional[str] = None,
+        name: str | None = None,
+        approved_by: str | None = None,
         requires_approval: bool = False,
-        approver: Optional[Callable] = None,
+        approver: Callable | None = None,
     ):
         """Decorator that records each call of a tool, its result and its approval."""
         _check_approval_options(approved_by, requires_approval, approver)
 
         def decorate(f):
-            if inspect.iscoroutinefunction(f):
-                raise TypeError("async tools are not supported in this version")
+            _check_supported(f)
             sig = inspect.signature(f)
             tool_name = name or f.__name__
 
@@ -191,7 +224,7 @@ class Ledger:
                     approver,
                 )
 
-            wrapper.__hakiki_ledger__ = self
+            wrapper.__hakiki_ledger__ = self  # type: ignore[attr-defined]  # marks wrapped tools
             return wrapper
 
         return decorate(fn) if fn is not None else decorate
@@ -200,14 +233,15 @@ class Ledger:
         self,
         tool_name: str,
         fn: Callable,
-        args: Optional[dict] = None,
+        args: dict | None = None,
         *,
-        approved_by: Optional[str] = None,
+        approved_by: str | None = None,
         requires_approval: bool = False,
-        approver: Optional[Callable] = None,
+        approver: Callable | None = None,
     ):
         """Run ``fn(**args)`` through the ledger without decorating it."""
         _check_approval_options(approved_by, requires_approval, approver)
+        _check_supported(fn)
         args = dict(args or {})
         return self._run(tool_name, lambda: fn(**args), args, approved_by, requires_approval, approver)
 
@@ -248,6 +282,14 @@ class Ledger:
         start = time.perf_counter()
         try:
             result = invoke()
+            if inspect.isawaitable(result):
+                close = getattr(result, "close", None)
+                if callable(close):
+                    close()  # the work never started; avoid a "never awaited" warning
+                raise AwaitableReturned(
+                    f"tool {tool_name!r} returned an awaitable; async tools are not supported "
+                    "in this version"
+                )
         except Exception as exc:
             self._append(
                 "tool_error",
@@ -286,11 +328,23 @@ def _check_approval_options(approved_by, requires_approval, approver):
         raise ValueError("use either approved_by or requires_approval, not both")
 
 
+def _check_supported(fn: Callable) -> None:
+    """Refuse functions whose work has not happened by the time they return."""
+    if inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn):
+        raise TypeError("async tools are not supported in this version")
+    if inspect.isgeneratorfunction(fn):
+        raise TypeError("generator tools are not supported in this version")
+
+
 def _bind(sig: inspect.Signature, args: tuple, kwargs: dict) -> dict:
     try:
-        return dict(sig.bind(*args, **kwargs).arguments)
+        bound = dict(sig.bind(*args, **kwargs).arguments)
     except TypeError:
         return {"args": list(args), "kwargs": dict(kwargs)}
+    first = next(iter(sig.parameters), None)
+    if first in ("self", "cls"):  # their repr adds nothing and makes hashes unrepeatable
+        bound.pop(first, None)
+    return bound
 
 
 def _ms(start: float) -> int:
@@ -301,13 +355,15 @@ def _clean(value: Any, redact: set, depth: int = 0) -> Any:
     """Make a value JSON-safe, dropping any dict key named in ``redact``."""
     if depth > _MAX_DEPTH:
         return "<too deep>"
-    if value is None or isinstance(value, (bool, int, str)):
+    if isinstance(value, str):
+        return safe_text(value)
+    if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else repr(value)
     if isinstance(value, dict):
         return {
-            str(k): _clean(v, redact, depth + 1)
+            safe_text(str(k)): _clean(v, redact, depth + 1)
             for k, v in value.items()
             if str(k).lower() not in redact
         }
@@ -316,11 +372,11 @@ def _clean(value: Any, redact: set, depth: int = 0) -> Any:
         return [_clean(v, redact, depth + 1) for v in items]
     if isinstance(value, (bytes, bytearray)):
         return {"bytes_sha256": sha256_hex(bytes(value)), "len": len(value)}
-    return repr(value)
+    return safe_text(repr(value))
 
 
 def _summary(clean: Any, original: Any) -> dict:
-    summary = {"type": type(original).__name__}
+    summary: dict = {"type": type(original).__name__}
     if isinstance(clean, (str, list, dict)):
         summary["len"] = len(clean)
     if isinstance(clean, dict):
@@ -328,7 +384,15 @@ def _summary(clean: Any, original: Any) -> dict:
     return summary
 
 
-def _last_entry(path: Path) -> Optional[dict]:
+def _file_size(path: Path) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _last_entry(path: Path) -> dict | None:
+    """The last entry of an existing log, or None for a new or empty file."""
     if not path.exists():
         return None
     last = None
@@ -339,6 +403,15 @@ def _last_entry(path: Path) -> Optional[dict]:
     if last is None:
         return None
     try:
-        return json.loads(last.decode("utf-8"))
+        entry = parse_json_line(last)
     except ValueError as exc:
         raise ValueError(f"last line of {path} is not valid JSON; refusing to append") from exc
+    if not (
+        isinstance(entry, dict)
+        and isinstance(entry.get("log_id"), str)
+        and isinstance(entry.get("seq"), int)
+        and not isinstance(entry.get("seq"), bool)
+        and isinstance(entry.get("hash"), str)
+    ):
+        raise ValueError(f"last line of {path} is not a log entry; refusing to append")
+    return entry
