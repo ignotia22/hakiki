@@ -26,26 +26,26 @@ pip install -e .
 python examples/tamper_demo.py
 ```
 
-The demo records four invoice payments, takes a checkpoint after the third, then attacks the log. Output, with long lines trimmed at `...`:
+The demo records four invoice payments, takes a checkpoint after the third, then attacks the log. This is the output of one run. The key fingerprint is different every time:
 
 ```text
 == 1. The untouched log
-INTACT (exit code 0): Every entry is genuine and in its original order: ...
+INTACT (exit code 0): Every entry carries a valid signature from key 5d61f763c864d652 and the chain is unbroken. Anyone without that key could not have edited, added, removed or reordered entries. The log matches 1 checkpoint.
 
 == 2. One entry edited (approver changed to 'nobody')
-TAMPERED (exit code 1): This log was changed after it was written: ...
+TAMPERED (exit code 1): This log does not verify. At least one entry or checkpoint was edited, added, removed, reordered, rewritten after a checkpoint or signed with a different key, so the log cannot be relied on.
    - entry 1: contents do not match its hash (edited)
 
 == 3. Last entries deleted, checked WITHOUT checkpoints
-INTACT: Every entry is genuine and in its original order: ...
+INTACT: Every entry carries a valid signature from key 5d61f763c864d652 and the chain is unbroken. Anyone without that key could not have edited, added, removed or reordered entries. No checkpoints were checked, so entries deleted from the end would not be detected.
    (missed: this is why checkpoints exist)
 
 == 4. Same truncated log, checked WITH the checkpoint
-INCOMPLETE (exit code 2): The entries that remain are genuine, but some are missing: ...
+INCOMPLETE (exit code 2): Entries are missing. An earlier checkpoint recorded more than this log now holds. The entries that are present carry valid signatures from key 5d61f763c864d652 and the chain is unbroken.
    - checkpoint 1 shows the log reached 6 entries, but only 4 remain
 ```
 
-Case 3 is a miss. Deleting entries from the end leaves a valid chain, so a hash chain on its own cannot see it. Case 4 closes the gap: a checkpoint kept where the operator cannot edit it remembers how long the log was.
+Case 3 is a miss. Deleting entries from the end leaves a valid chain, so a hash chain on its own cannot see it. Case 4 closes the gap: a checkpoint kept where the operator cannot edit it remembers how long the log was. If someone cuts the log back and writes different entries in their place, the checkpoint no longer matches and the verdict is TAMPERED.
 
 ## Why Hakiki
 
@@ -63,7 +63,7 @@ Case 3 is a miss. Deleting entries from the end leaves a valid chain, so a hash 
 
 **For agent builders.** Create a `Ledger` and decorate your tools. There is no daemon, proxy or server to run. CI tests every push on Python 3.10 to 3.13 on Linux, macOS and Windows.
 
-**For engineers.** The package is about 1,300 lines (`wc -l src/hakiki/*.py`) and depends only on `cryptography`. It uses SHA-256, Ed25519 and canonical JSON. The test suite attacks the log with edits, deletions, reordering, insertions, forged signatures, wrong keys, truncation and tampered checkpoints. One test documents the attack it misses without a checkpoint.
+**For engineers.** The package is small enough to read in an evening (`wc -l src/hakiki/*.py`) and depends only on `cryptography`. It uses SHA-256, Ed25519 and canonical JSON. The test suite attacks the log with edits, deletions, reordering, insertions, forged signatures, wrong keys, truncation, rewritten history and tampered checkpoints, and a fuzz test applies 600 random mutations to a valid log. One test documents the attack it misses without a checkpoint.
 
 ## Quickstart
 
@@ -122,6 +122,8 @@ tool_results = run_anthropic_tool_uses(ledger, response, {"lookup_order": lookup
 
 `run_openai_tool_calls` handles OpenAI Chat Completions and Responses API responses. `run_anthropic_tool_uses` handles Anthropic Messages responses. Both accept SDK objects or plain dicts, and neither SDK is a dependency. Tool errors and rejected approvals are recorded and returned to the model as error results, so the agent loop keeps going.
 
+A tool with no parameters works too: empty or `null` arguments, which several providers send, are treated as no arguments.
+
 `run_openai_tool_calls` also accepts the raw JSON body of a chat-completions response. That is the format servers with an OpenAI-compatible API return, Ollama and vLLM among them. [`test_openai_compatible_chat_completions_json`](https://github.com/ignotia22/hakiki/blob/main/tests/test_integrations.py) checks a body in that format. The integration tests use fake responses and make no network calls. They check the format and do not run against any provider's service.
 
 ## Approvals
@@ -165,9 +167,11 @@ By default the log holds a SHA-256 hash of each set of arguments and each result
 Ledger("run.jsonl", key="hakiki.key", capture="full", redact=["password", "api_key"])
 ```
 
+`redact` only removes dictionary keys. It does not search inside values. In `capture="full"` mode a secret still reaches the file if it is inside a plain string, an exception message, the `repr` of an object or a list of tuples. If a value might hold a secret, keep the default `capture="hash"`.
+
 ## Checkpoints
 
-A checkpoint is a small signed record of how far the log had reached: `log_id`, `seq`, `head_hash`, `count` and `ts`. If the log later turns out shorter, or the entry at that position has changed, `verify` reports INCOMPLETE.
+A checkpoint is a small signed record of how far the log had reached: `log_id`, `seq`, `head_hash`, `count` and `ts`. If the log later turns out shorter than a checkpoint recorded, `verify` reports INCOMPLETE. If the entry at that position is a different one, the log was rewritten and `verify` reports TAMPERED.
 
 ```bash
 hakiki checkpoint run.jsonl --key hakiki.key --out checkpoints.jsonl
@@ -190,7 +194,7 @@ hakiki report run.jsonl --pubkey hakiki.pub --checkpoints checkpoints.jsonl --fo
 hakiki report run.jsonl --pubkey hakiki.pub --format md --out report.md
 ```
 
-The HTML report is one file with no JavaScript, and it prints cleanly. This is the top of a real report, from running [`examples/approvals.py`](https://github.com/ignotia22/hakiki/blob/main/examples/approvals.py) and taking one checkpoint:
+The HTML report is one file with no JavaScript, and it prints cleanly. Its overview shows when it was generated, the Hakiki version and the SHA-256 of the log and checkpoints files. A report is a summary that anyone could edit, so the way to confirm one is to run `hakiki verify` on the log yourself and compare the file hash. This is the top of a real report, from running [`examples/approvals.py`](https://github.com/ignotia22/hakiki/blob/main/examples/approvals.py) and taking one checkpoint:
 
 <p align="center"><img src="https://raw.githubusercontent.com/ignotia22/hakiki/main/docs/assets/report-preview.png" alt="Hakiki report: an INTACT verdict, an overview table, tool counts and an approvals table" width="720"></p>
 
@@ -209,14 +213,14 @@ Each event is one line of JSON. This is the entry behind the privacy example abo
 - **Chain.** `prev_hash` is the previous entry's `hash`. The first entry uses 64 zeros.
 - **Signature.** `sig` is Ed25519 over the hex `hash`. `key_id` is a 16-character fingerprint of the public key, for display only.
 - **Verification.** `verify` checks `seq`, `prev_hash`, `hash` and `sig` for every entry against the public key you pass in. It never trusts a key stored in the log. Checkpoints are signed over their own canonical JSON and checked the same way.
-- **Verdict.** TAMPERED if any entry or checkpoint fails. Otherwise INCOMPLETE if the log is empty, or is shorter than or differs from a checkpoint. Otherwise INTACT.
-- **Writes.** Appends happen under a lock and are flushed and synced to disk before the call returns. Reopening a log continues its chain.
+- **Verdict.** TAMPERED if any entry or checkpoint fails, or if a checkpoint's entry exists but is not the one it recorded. Otherwise INCOMPLETE if the log is empty or shorter than a checkpoint recorded. Otherwise INTACT. No file content makes `verify` or `report` raise: anything that cannot be checked counts as TAMPERED.
+- **Writes.** Appends happen under a lock and are flushed and synced to disk before the call returns. Before each append the ledger checks that the file is the size it left it, and raises `LogChangedError` if something else has written to it. Reopening a log continues its chain.
 
 The core lives in [`ledger.py`](https://github.com/ignotia22/hakiki/blob/main/src/hakiki/ledger.py), [`verify.py`](https://github.com/ignotia22/hakiki/blob/main/src/hakiki/verify.py), [`checkpoint.py`](https://github.com/ignotia22/hakiki/blob/main/src/hakiki/checkpoint.py) and [`entry.py`](https://github.com/ignotia22/hakiki/blob/main/src/hakiki/entry.py).
 
 ## Limitations
 
-Hakiki shows that a log was not changed after it was written. It does not show that the log is complete or true.
+Hakiki shows that a log was not changed by anyone without the signing key after it was written. It does not show that the log is complete or true.
 
 - **No checkpoint, no truncation detection.** Without a checkpoint kept out of the operator's reach, entries deleted from the end go unnoticed.
 - **The key holder can rewrite history.** The ledger signs inside the agent's process, so it needs the private key there. Whoever controls that machine can forge new entries, or rewrite the log back to the latest checkpoint they cannot reach. Keep the key out of the agent's working directory, prompts and tools.
@@ -224,9 +228,13 @@ Hakiki shows that a log was not changed after it was written. It does not show t
 - **Timestamps come from the local clock** and are not independently certified.
 - **Hashes are not encryption.** A hash of a guessable value, such as "yes", a small amount or an email address from a known list, can be found by trying candidates. Summaries reveal types, lengths and top-level dictionary keys. Redacted keys are dropped before hashing, so the hash does not cover them.
 - **Approvers are not authenticated.** Names, reasons and notes are stored as your code supplies them.
-- **One writer process per log file.** Threads are safe. Two processes appending to the same file are not supported.
-- **No async tools** in v0.1. Decorating one raises `TypeError`.
-- **Values that are not JSON** are captured with `repr()`, so their hashes may not be reproducible elsewhere.
+- **One writer per log file.** Threads sharing one `Ledger` are safe. A second `Ledger` on the same file, in the same process or another, gets `LogChangedError` on its next write once the first has written. Two writers that append at the very same moment can still each add one entry before both are stopped, and that log then reports TAMPERED.
+- **No async or generator tools yet.** Their work has not happened by the time they return, so they cannot be recorded truthfully. Decorating an async function, a generator or an async generator raises `TypeError`. A tool that returns an awaitable is recorded as a `tool_error` and raises `TypeError`. A plain function that returns a generator object is not caught: it is logged as finished before the generator runs.
+- **`redact` only removes dictionary keys.** See Privacy above.
+- **Values that are not JSON** are captured with `repr()`, so their hashes may not be reproducible elsewhere. The `self` and `cls` arguments of methods are left out for that reason.
+- **Characters UTF-8 cannot encode** (lone surrogates, which a bad escape in model output can produce) are stored in Python's `backslashreplace` form, for example the six characters `\ud800`. Hashes are taken over that form, so they stay reproducible.
+- **A clock that goes backwards is not flagged.** `verify` does not compare timestamps between entries.
+- **Reopening a log does not verify it.** `Ledger` reads only the last line, so it carries on writing after a log that was already tampered with.
 - **A crash mid-write** can leave a partial last line. `verify` then reports TAMPERED, and the ledger refuses to append.
 
 ## When Hakiki isn't the right tool
@@ -234,6 +242,15 @@ Hakiki shows that a log was not changed after it was written. It does not show t
 Hakiki is a tamper-evident record and nothing more. If you need to replay agent runs, diff behaviour between versions, enforce policy through a proxy or browse traces in a dashboard, use a fuller observability or governance platform. Hakiki can run alongside it when you also want a signed record that a third party can check.
 
 ## Roadmap
+
+Planned for 0.2:
+
+- Async tool support, including generators and async generators
+- Approval linking: `ledger.approve` returns an ID that a later tool call can reference, so a sign-off and the action it allowed appear as one row
+- Non-fatal warnings from `verify`, starting with timestamps that go backwards
+- An opt-in `verify_on_open=True`, so a ledger refuses to continue a log that does not verify
+
+Later:
 
 - RFC 3161 trusted timestamps for entries and checkpoints
 - Adapters for LangChain, CrewAI and MCP

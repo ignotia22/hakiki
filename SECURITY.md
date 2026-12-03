@@ -17,6 +17,8 @@ Please do not open a public issue for a vulnerability.
 Anything that lets a changed log verify as INTACT, or a shortened log pass a checkpoint check. For example:
 
 - an edited, inserted, removed or reordered entry that `verify` accepts
+- a log rewritten after a checkpoint that verifies as INTACT or INCOMPLETE when that checkpoint is supplied
+- any file content that makes `verify` or `report` raise an exception
 - an entry or checkpoint accepted with a forged or mismatched signature
 - a way to make `verify` trust a key other than the one the caller passes
 - raw argument or result values written to the log in the default `capture="hash"` mode

@@ -10,3 +10,5 @@ venv/
 *.key
 *.pub
 hakiki-report.*
+.mypy_cache/
+.ruff_cache/

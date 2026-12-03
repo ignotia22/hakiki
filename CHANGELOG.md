@@ -4,18 +4,58 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.1] - 2026-12-03
+
+Fixes from an outside review of 0.1.0, so that verdicts and reports never say
+more than the log shows.
 
 ### Changed
 
+- **A rewritten log now reports TAMPERED, where it used to report
+  INCOMPLETE.** If a checkpoint's entry is present but is not the entry the
+  checkpoint recorded, the log was rewritten after that checkpoint. A log
+  that is simply shorter than a checkpoint still reports INCOMPLETE. Scripts
+  that read the exit code will see `1` instead of `2` for this case.
+- The verdict explanations state what was checked. INTACT now reads "Every
+  entry carries a valid signature from key <fingerprint> and the chain is
+  unbroken. Anyone without that key could not have edited, added, removed or
+  reordered entries."
 - The approvals table in reports has an Outcome column. It shows the tool
   call each approval led to and whether it succeeded or failed, that a
   rejected call was not recorded, or that no tool call was recorded after a
   hand-recorded sign-off. Before, an approval recorded with
   `ledger.approve(...)` could read as if the action had been carried out.
-- The "what this report does not prove" section says that an approval does
-  not show the action was carried out unless the Outcome links it to a tool
-  call.
+- `self` and `cls` are no longer captured as tool arguments, and are not
+  passed to approver functions.
+- Decorating a generator or async generator function raises `TypeError`, as
+  async functions already did. `ledger.call` applies the same check.
+
+### Added
+
+- Reports show when they were generated, the Hakiki version and the SHA-256
+  of the log and checkpoints files, and say that the way to confirm a report
+  is to run `hakiki verify` yourself.
+- `LogChangedError`: a ledger refuses to append if another writer has
+  changed the file since it last wrote.
+- `VerifyResult.log_sha256` and `VerifyResult.checkpoints_sha256`.
+- A release workflow that publishes to PyPI with Trusted Publishing, lint
+  and type checks in CI, and a seeded fuzz test of `verify` and the reports.
+
+### Fixed
+
+- `verify` and `hakiki report` no longer raise on hostile files: deeply
+  nested JSON, malformed entries and malformed checkpoints report TAMPERED.
+- Reopening a log whose last line is valid JSON but not an entry raises a
+  clear `ValueError`.
+- Strings with characters UTF-8 cannot encode (lone surrogates) no longer
+  make logging fail after the tool has run. They are stored in
+  `backslashreplace` form.
+- A tool that returns an awaitable is recorded as a `tool_error` and raises
+  `TypeError`. It used to be logged as finished before it had run.
+- `run_openai_tool_calls` accepts empty, whitespace-only and `null`
+  arguments for tools that take no parameters.
+- The source archive on PyPI includes the test fixtures and examples, so its
+  tests can run.
 
 ## [0.1.0] - 2026-11-27
 
@@ -47,5 +87,5 @@ First public release.
 - Examples: `quickstart.py`, `approvals.py`, `tamper_demo.py`.
 - CI on Python 3.10 to 3.13 on Ubuntu, macOS and Windows.
 
-[Unreleased]: https://github.com/ignotia22/hakiki/compare/v0.1.0...HEAD
+[0.1.1]: https://github.com/ignotia22/hakiki/releases/tag/v0.1.1
 [0.1.0]: https://github.com/ignotia22/hakiki/releases/tag/v0.1.0
