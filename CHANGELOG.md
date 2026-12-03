@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- The approvals table in reports has an Outcome column. It shows the tool
+  call each approval led to and whether it succeeded or failed, that a
+  rejected call was not recorded, or that no tool call was recorded after a
+  hand-recorded sign-off. Before, an approval recorded with
+  `ledger.approve(...)` could read as if the action had been carried out.
+- The "what this report does not prove" section says that an approval does
+  not show the action was carried out unless the Outcome links it to a tool
+  call.
+
 ## [0.1.0] - 2026-11-27
 
 First public release.
@@ -34,4 +47,5 @@ First public release.
 - Examples: `quickstart.py`, `approvals.py`, `tamper_demo.py`.
 - CI on Python 3.10 to 3.13 on Ubuntu, macOS and Windows.
 
+[Unreleased]: https://github.com/ignotia22/hakiki/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/ignotia22/hakiki/releases/tag/v0.1.0

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections import Counter
 from html import escape
 
 from .verify import INCOMPLETE, INTACT, TAMPERED, VerifyResult
@@ -26,6 +25,8 @@ DOES_NOT_PROVE = [
     "Keep the key away from the agent and keep checkpoints where the operator cannot edit them.",
     "That the times are correct. They come from the computer's own clock.",
     "Who the approvers really are. Names are recorded as the software supplied them.",
+    "That an approved action was carried out, unless the Outcome column links the approval to a "
+    "tool call. Sign-offs recorded by hand are not linked to any tool call.",
     "What the inputs and outputs were, unless full capture was switched on. By default only "
     "fingerprints (hashes) are kept, which can confirm a value you already have but not reveal it.",
 ]
@@ -64,12 +65,59 @@ def _describe(e: dict) -> str:
     return _text(d)
 
 
+def _num(e: dict) -> str:
+    return str(e["seq"] + 1) if isinstance(e.get("seq"), int) else "?"
+
+
+def _outcomes(entries: list):
+    """Return a function giving the Outcome text for an approval row.
+
+    Outcomes state only what the log shows: the tool call an approval is
+    linked to and its result, or that no such call was recorded.
+    """
+    calls_by_approval, results_by_call = {}, {}
+    for e in entries:
+        d = e.get("data") if isinstance(e.get("data"), dict) else {}
+        a = e.get("approval") if isinstance(e.get("approval"), dict) else {}
+        if e.get("type") == "tool_call" and isinstance(a.get("ref_seq"), int):
+            calls_by_approval.setdefault(a["ref_seq"], e)
+        if e.get("type") in ("tool_result", "tool_error") and isinstance(d.get("call_seq"), int):
+            results_by_call.setdefault(d["call_seq"], e)
+    call_seqs = [e["seq"] for e in entries if e.get("type") == "tool_call" and isinstance(e.get("seq"), int)]
+
+    def of_call(call: dict) -> str:
+        res = results_by_call.get(call.get("seq"))
+        if res is None:
+            return f"Tool called (entry {_num(call)}). No result recorded."
+        if res.get("type") == "tool_result":
+            return f"Carried out. The tool ran and succeeded (entry {_num(res)})."
+        err = res["data"].get("error", "an error")
+        return f"Attempted. The tool ran and failed with {err} (entry {_num(res)})."
+
+    def of_approval(e: dict) -> str:
+        d = e.get("data") if isinstance(e.get("data"), dict) else {}
+        a = e.get("approval") if isinstance(e.get("approval"), dict) else {}
+        seq = e.get("seq")
+        if "tool" in d:  # decided before a tool call
+            if a.get("status") != "approved":
+                return "Blocked. No tool call recorded."
+            call = calls_by_approval.get(seq)
+            return of_call(call) if call else "No tool call recorded after this approval."
+        # recorded by hand with ledger.approve(): not linked to any tool call
+        word = "approval" if a.get("status") == "approved" else "decision"
+        if isinstance(seq, int) and any(s > seq for s in call_seqs):
+            return "Not linked to a tool call. See the timeline for later calls."
+        return f"No tool call recorded after this {word}."
+
+    return of_approval, of_call
+
+
 def build_report(result: VerifyResult) -> dict:
     """Collect everything a report shows into a plain dictionary."""
     entries = result.entries
     tools: dict = {}
     approvals = []
-    blocked = Counter()
+    of_approval, of_call = _outcomes(entries)
     for e in entries:
         d = e.get("data") if isinstance(e.get("data"), dict) else {}
         a = e.get("approval") if isinstance(e.get("approval"), dict) else {}
@@ -88,11 +136,12 @@ def build_report(result: VerifyResult) -> dict:
                 "decision": str(a.get("status", "?")),
                 "by": str(a.get("by") or "—"),
                 "reason": str(a.get("reason") or ""),
+                "outcome": of_approval(e),
             })
         elif t == "tool_call" and a.get("standing"):
             approvals.append({
                 "when": _when(e.get("ts")), "what": tool, "decision": "approved (standing)",
-                "by": str(a.get("by")), "reason": "",
+                "by": str(a.get("by")), "reason": "", "outcome": of_call(e),
             })
 
     def distinct(field):
@@ -154,8 +203,9 @@ def render_markdown(result: VerifyResult) -> str:
     )
     parts.append("## Approvals")
     parts.append(
-        _md_table(["When", "Action", "Decision", "By", "Reason"],
-                  [(a["when"], a["what"], a["decision"], a["by"], a["reason"]) for a in r["approvals"]])
+        _md_table(["When", "Action", "Decision", "By", "Reason", "Outcome"],
+                  [(a["when"], a["what"], a["decision"], a["by"], a["reason"], a["outcome"])
+                   for a in r["approvals"]])
         if r["approvals"] else "No approvals were recorded."
     )
     parts += ["## Timeline", _md_table(["#", "When", "Type", "What happened"], r["timeline"])]
@@ -245,10 +295,10 @@ def render_html(result: VerifyResult) -> str:
         rows = [
             (e(a["when"]), e(a["what"]),
              f'<span class="rejected">{e(a["decision"])}</span>' if a["decision"] == "rejected" else e(a["decision"]),
-             e(a["by"]), e(a["reason"]))
+             e(a["by"]), e(a["reason"]), e(a["outcome"]))
             for a in r["approvals"]
         ]
-        out.append(_table(["When", "Action", "Decision", "By", "Reason"], rows))
+        out.append(_table(["When", "Action", "Decision", "By", "Reason", "Outcome"], rows))
     else:
         out.append("<p>No approvals were recorded.</p>")
     out.append("<h2>Timeline</h2>")

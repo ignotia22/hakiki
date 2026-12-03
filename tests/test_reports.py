@@ -91,3 +91,59 @@ def test_report_survives_mangled_entries(keys, log_path):
 def test_unknown_format(busy_log, keys):
     with pytest.raises(ValueError):
         render(verify(busy_log, keys[1]), "pdf")
+
+
+def outcomes(log_path, keys):
+    return [(a["what"], a["decision"], a["outcome"]) for a in build_report(verify(log_path, keys[1]))["approvals"]]
+
+
+def test_outcome_column(busy_log, keys):
+    rows = outcomes(busy_log, keys)
+    assert rows[0] == ("send_invoice", "approved (standing)", "Carried out. The tool ran and succeeded (entry 2).")
+    assert ("refund", "rejected", "Blocked. No tool call recorded.") in rows
+    assert ("close ticket 7", "approved", "No tool call recorded after this approval.") in rows
+
+
+def test_manual_sign_off_is_not_shown_as_carried_out(keys, log_path):
+    """A hand-recorded approval with no call after it must not read as done."""
+    ledger = Ledger(log_path, keys[0])
+    ledger.approve("refund 950 on A-1002", by="manager@example.com", reason="long-standing customer")
+    ledger.note("end of run")
+    assert outcomes(log_path, keys) == [
+        ("refund 950 on A-1002", "approved", "No tool call recorded after this approval.")
+    ]
+    html = render_html(verify(log_path, keys[1]))
+    assert "<th>Outcome</th>" in html
+    assert "No tool call recorded after this approval." in html
+    assert "| No tool call recorded after this approval. |" in render_markdown(verify(log_path, keys[1]))
+
+
+def test_manual_sign_off_followed_by_unlinked_calls(keys, log_path):
+    ledger = Ledger(log_path, keys[0])
+    ledger.approve("delete account 9", by="sam@example.com", status="rejected")
+    ledger.call("lookup", lambda: 1)
+    assert outcomes(log_path, keys) == [
+        ("delete account 9", "rejected", "Not linked to a tool call. See the timeline for later calls.")
+    ]
+
+
+def test_approved_tool_that_failed(keys, log_path):
+    ledger = Ledger(log_path, keys[0])
+
+    @ledger.tool(requires_approval=True, approver=lambda t, a: Approval("approved", by="ops@example.com"))
+    def charge(amount):
+        raise TimeoutError("payment gateway")
+
+    with pytest.raises(TimeoutError):
+        charge(10)
+    assert outcomes(log_path, keys) == [
+        ("charge", "approved", "Attempted. The tool ran and failed with TimeoutError (entry 3).")
+    ]
+
+
+def test_approved_call_with_no_result_recorded(keys, log_path):
+    """For example, the process died while the tool was running."""
+    ledger = Ledger(log_path, keys[0])
+    ledger._append("approval", {"tool": "export", "args": {}}, approval={"status": "approved", "by": "ops", "reason": ""})
+    ledger._append("tool_call", {"tool": "export", "args": {}}, approval={"status": "approved", "by": "ops", "ref_seq": 0})
+    assert outcomes(log_path, keys) == [("export", "approved", "Tool called (entry 2). No result recorded.")]

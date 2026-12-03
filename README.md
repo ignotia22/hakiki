@@ -59,11 +59,11 @@ Case 3 is a miss. Deleting entries from the end leaves a valid chain, so a hash 
 | Extra services to run | None for a local file | None. A Python library and a file |
 | Checked independently by a third party | No | Yes, with your public key and `hakiki verify` |
 
-**For business owners.** `hakiki report` turns a log into one HTML page you can hand to a client, insurer or auditor. It opens with a single verdict and a sentence explaining it. Below that it lists what the agent did and who approved each action, and it ends with what the report does not prove.
+**For business owners.** `hakiki report` turns a log into one HTML page you can hand to a client, insurer or auditor. It opens with a single verdict and a sentence explaining it. Below that it lists what the agent did, who approved each action and whether the approved action was carried out, and it ends with what the report does not prove.
 
 **For agent builders.** Create a `Ledger` and decorate your tools. There is no daemon, proxy or server to run. CI tests every push on Python 3.10 to 3.13 on Linux, macOS and Windows.
 
-**For engineers.** The package is 1,286 lines (`wc -l src/hakiki/*.py`) and depends only on `cryptography`. It uses SHA-256, Ed25519 and canonical JSON. The test suite attacks the log with edits, deletions, reordering, insertions, forged signatures, wrong keys, truncation and tampered checkpoints. One test documents the attack it misses without a checkpoint.
+**For engineers.** The package is about 1,300 lines (`wc -l src/hakiki/*.py`) and depends only on `cryptography`. It uses SHA-256, Ed25519 and canonical JSON. The test suite attacks the log with edits, deletions, reordering, insertions, forged signatures, wrong keys, truncation and tampered checkpoints. One test documents the attack it misses without a checkpoint.
 
 ## Quickstart
 
@@ -146,6 +146,8 @@ ledger.approve("refund 950 on A-1002", by="manager@example.com")   # recorded by
 ```
 
 With `requires_approval=True`, the tool runs only when the approver returns `Approval("approved", ...)`. A rejection, no answer, any other return value or an approver that raises all count as no. The decision is logged, the tool does not run, and `ApprovalRejected` is raised.
+
+In the report, each approval has an Outcome that says only what the log shows: the tool call it led to and whether it succeeded, or that no call was recorded. `ledger.approve` records a decision made outside the agent, so it is not linked to any tool call, and the report says so rather than implying the action happened.
 
 ## Privacy
 
