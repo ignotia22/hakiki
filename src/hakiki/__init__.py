@@ -4,6 +4,7 @@ A signed, hash-chained record of what an agent did, which model it ran on and
 who approved each action.
 """
 
+from ._version import __version__
 from .checkpoint import make_checkpoint, read_checkpoints
 from .keys import (
     generate_keypair,
@@ -13,15 +14,14 @@ from .keys import (
     save_private_key,
     save_public_key,
 )
-from .ledger import Approval, ApprovalRejected, Ledger
+from .ledger import Approval, ApprovalRejected, Ledger, LogChangedError
 from .verify import INCOMPLETE, INTACT, TAMPERED, VerifyResult, verify
-
-__version__ = "0.1.0"
 
 __all__ = [
     "Ledger",
     "Approval",
     "ApprovalRejected",
+    "LogChangedError",
     "generate_keypair",
     "verify",
     "VerifyResult",

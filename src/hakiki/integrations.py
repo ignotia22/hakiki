@@ -10,7 +10,8 @@ returned to the model as error results rather than raised.
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from .ledger import ApprovalRejected, Ledger
 
@@ -45,12 +46,19 @@ def _run_one(ledger: Ledger, tools: Mapping[str, Callable], name: str, args: Any
 
 
 def _parse_json_args(raw: Any) -> Any:
-    if isinstance(raw, (dict, type(None))):
+    """Arguments as a dict, or None if they are not a JSON object.
+
+    Providers send "", whitespace or "null" for a tool with no parameters.
+    """
+    if raw is None or isinstance(raw, dict):
         return raw or {}
+    if isinstance(raw, str) and not raw.strip():
+        return {}
     try:
-        return json.loads(raw)
-    except (TypeError, ValueError):
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
         return None
+    return {} if parsed is None else parsed
 
 
 def run_openai_tool_calls(ledger: Ledger, response: Any, tools: Mapping[str, Callable]) -> list:

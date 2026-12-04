@@ -69,7 +69,8 @@ def test_anthropic_sdk_objects_with_approval(keys, log_path):
         NS(type="tool_use", id="toolu_2", name="refund", input={"amount": 50}),
     ])
     out = run_anthropic_tool_uses(ledger, response, {"get_weather": get_weather, "refund": refund})
-    assert out[0] == {"type": "tool_result", "tool_use_id": "toolu_1", "content": json.dumps({"city": "Kampala", "temp_c": 21})}
+    weather = json.dumps({"city": "Kampala", "temp_c": 21})
+    assert out[0] == {"type": "tool_result", "tool_use_id": "toolu_1", "content": weather}
     assert out[1]["is_error"] is True and "not today" in out[1]["content"]
     assert types(log_path, keys) == [
         ("tool_call", "get_weather"), ("tool_result", "get_weather"), ("approval", "refund"),
@@ -127,3 +128,28 @@ def test_openai_compatible_chat_completions_json(keys, log_path):
         {"role": "tool", "tool_call_id": "call_b", "content": json.dumps({"city": "Kisumu", "temp_c": 21})},
     ]
     assert types(log_path, keys) == [("tool_call", "get_weather"), ("tool_result", "get_weather")] * 2
+
+
+def test_openai_empty_or_null_arguments_mean_no_arguments(keys, log_path):
+    """Several providers send "" or "null" for a tool that takes no parameters."""
+    ledger = Ledger(log_path, keys[0])
+
+    def ping():
+        return "pong"
+
+    calls = [
+        {"id": f"c{i}", "function": {"name": "ping", "arguments": raw}}
+        for i, raw in enumerate(["", "   ", "null", None, "{}"])
+    ]
+    out = run_openai_tool_calls(ledger, {"choices": [{"message": {"tool_calls": calls}}]}, {"ping": ping})
+    assert [o["content"] for o in out] == ["pong"] * 5
+    responses = NS(output=[NS(type="function_call", call_id="f1", name="ping", arguments="")])
+    assert run_openai_tool_calls(ledger, responses, {"ping": ping})[0]["output"] == "pong"
+
+    bad = [
+        {"id": f"b{i}", "function": {"name": "ping", "arguments": raw}}
+        for i, raw in enumerate(["[]", "3", '"text"', "false", "{not json"])
+    ]
+    out = run_openai_tool_calls(ledger, {"choices": [{"message": {"tool_calls": bad}}]}, {"ping": ping})
+    assert all("InvalidArguments" in o["content"] for o in out)
+    assert verify(log_path, keys[1]).status == INTACT

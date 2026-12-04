@@ -23,6 +23,23 @@ def canonical(obj: Any) -> bytes:
     ).encode("utf-8")
 
 
+def safe_text(text: str) -> str:
+    """Replace characters UTF-8 cannot encode (lone surrogates) with a stable escape."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def parse_json_line(line: bytes) -> Any:
+    """Parse one line of a file. Anything that is not valid JSON raises ValueError."""
+    try:
+        return json.loads(line.decode("utf-8"))
+    except RecursionError as exc:
+        raise ValueError("JSON is nested too deeply") from exc
+
+
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 

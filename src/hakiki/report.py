@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
-from collections import Counter
+from datetime import datetime, timezone
 from html import escape
+from typing import Any
 
+from ._version import __version__
+from .entry import safe_text
 from .verify import INCOMPLETE, INTACT, TAMPERED, VerifyResult
 
 MAX_TIMELINE = 2000
@@ -14,10 +17,12 @@ PROVES = [
     "Every entry was signed by whoever holds the private key that matches the public key "
     "used for this check (fingerprint {key_id}).",
     "Unless the verdict says otherwise, no entry was edited, inserted, removed from the middle "
-    "or reordered after it was written.",
+    "or reordered by anyone who does not hold that key.",
     "If checkpoints were supplied, the log still holds everything up to the latest checkpoint.",
 ]
 DOES_NOT_PROVE = [
+    "That this report itself is unaltered. It is a summary that anyone could edit. To confirm "
+    "it, run hakiki verify on the log yourself and compare the file's SHA-256 with the one above.",
     "That the agent recorded everything it did. Actions taken outside the recorded tools do "
     "not appear here.",
     "That nothing was deleted from the end of the log after the last checkpoint. Without "
@@ -26,6 +31,8 @@ DOES_NOT_PROVE = [
     "Keep the key away from the agent and keep checkpoints where the operator cannot edit them.",
     "That the times are correct. They come from the computer's own clock.",
     "Who the approvers really are. Names are recorded as the software supplied them.",
+    "That an approved action was carried out, unless the Outcome column links the approval to a "
+    "tool call. Sign-offs recorded by hand are not linked to any tool call.",
     "What the inputs and outputs were, unless full capture was switched on. By default only "
     "fingerprints (hashes) are kept, which can confirm a value you already have but not reveal it.",
 ]
@@ -41,9 +48,26 @@ def _text(value, limit=200) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
+def _dict(value: Any) -> dict:
+    """The value if it is a dict, otherwise an empty one. Log content is untrusted."""
+    return value if isinstance(value, dict) else {}
+
+
+def _seq(e: dict) -> int | None:
+    """An entry's sequence number, or None if it is not a usable number."""
+    seq = e.get("seq")
+    return seq if isinstance(seq, int) and not isinstance(seq, bool) else None
+
+
+def _num(e: dict) -> str:
+    """The 1-based entry number shown to readers, or "?"."""
+    seq = _seq(e)
+    return str(seq + 1) if seq is not None else "?"
+
+
 def _describe(e: dict) -> str:
-    d = e.get("data") if isinstance(e.get("data"), dict) else {}
-    a = e.get("approval") if isinstance(e.get("approval"), dict) else {}
+    d = _dict(e.get("data"))
+    a = _dict(e.get("approval"))
     tool = str(d.get("tool", "?"))
     t = e.get("type")
     if t == "tool_call":
@@ -60,19 +84,68 @@ def _describe(e: dict) -> str:
     if t == "note":
         return "Note: " + _text(d.get("message", ""))
     if t == "checkpoint":
-        return f"Checkpoint taken at entry {int(d.get('seq', -1)) + 1}"
+        return f"Checkpoint taken at entry {_num(d)}"
     return _text(d)
 
 
-def build_report(result: VerifyResult) -> dict:
+def _outcomes(entries: list):
+    """Return a function giving the Outcome text for an approval row.
+
+    Outcomes state only what the log shows: the tool call an approval is
+    linked to and its result, or that no such call was recorded.
+    """
+    calls_by_approval: dict = {}
+    results_by_call: dict = {}
+    for e in entries:
+        d = _dict(e.get("data"))
+        a = _dict(e.get("approval"))
+        ref, call_seq = _seq({"seq": a.get("ref_seq")}), _seq({"seq": d.get("call_seq")})
+        if e.get("type") == "tool_call" and ref is not None:
+            calls_by_approval.setdefault(ref, e)
+        if e.get("type") in ("tool_result", "tool_error") and call_seq is not None:
+            results_by_call.setdefault(call_seq, e)
+    call_seqs = [n for e in entries if e.get("type") == "tool_call" for n in [_seq(e)] if n is not None]
+
+    def of_call(call: dict) -> str:
+        res = results_by_call.get(_seq(call))
+        if res is None:
+            return f"Tool called (entry {_num(call)}). No result recorded."
+        if res.get("type") == "tool_result":
+            return f"Carried out. The tool ran and succeeded (entry {_num(res)})."
+        err = _dict(res.get("data")).get("error", "an error")
+        return f"Attempted. The tool ran and failed with {err} (entry {_num(res)})."
+
+    def of_approval(e: dict) -> str:
+        d = _dict(e.get("data"))
+        a = _dict(e.get("approval"))
+        seq = _seq(e)
+        if "tool" in d:  # decided before a tool call
+            if a.get("status") != "approved":
+                return "Blocked. No tool call recorded."
+            call = calls_by_approval.get(seq)
+            return of_call(call) if call else "No tool call recorded after this approval."
+        # recorded by hand with ledger.approve(): not linked to any tool call
+        word = "approval" if a.get("status") == "approved" else "decision"
+        if seq is not None and any(s > seq for s in call_seqs):
+            return "Not linked to a tool call. See the timeline for later calls."
+        return f"No tool call recorded after this {word}."
+
+    return of_approval, of_call
+
+
+def build_report(result: VerifyResult, generated: datetime | None = None) -> dict:
     """Collect everything a report shows into a plain dictionary."""
-    entries = result.entries
+    entries = [e for e in result.entries if isinstance(e, dict)]
+    generated = generated or datetime.now(timezone.utc)
+    files = [("Log file SHA-256", result.log_sha256)]
+    if result.checkpoints_sha256:
+        files.append(("Checkpoints file SHA-256", result.checkpoints_sha256))
     tools: dict = {}
     approvals = []
-    blocked = Counter()
+    of_approval, of_call = _outcomes(entries)
     for e in entries:
-        d = e.get("data") if isinstance(e.get("data"), dict) else {}
-        a = e.get("approval") if isinstance(e.get("approval"), dict) else {}
+        d = _dict(e.get("data"))
+        a = _dict(e.get("approval"))
         tool = str(d.get("tool", "?"))
         t = e.get("type")
         if t in ("tool_call", "tool_result", "tool_error"):
@@ -88,11 +161,12 @@ def build_report(result: VerifyResult) -> dict:
                 "decision": str(a.get("status", "?")),
                 "by": str(a.get("by") or "—"),
                 "reason": str(a.get("reason") or ""),
+                "outcome": of_approval(e),
             })
         elif t == "tool_call" and a.get("standing"):
             approvals.append({
                 "when": _when(e.get("ts")), "what": tool, "decision": "approved (standing)",
-                "by": str(a.get("by")), "reason": "",
+                "by": str(a.get("by")), "reason": "", "outcome": of_call(e),
             })
 
     def distinct(field):
@@ -112,11 +186,14 @@ def build_report(result: VerifyResult) -> dict:
             ("Checkpoints matched", str(result.checkpoints_checked)),
             ("Log ID", distinct("log_id")),
             ("Key fingerprint", result.key_id),
+            *[(k, v) for k, v in files if v],
+            ("Report generated", generated.strftime("%Y-%m-%d %H:%M:%S UTC")),
+            ("Hakiki version", __version__),
         ],
         "tools": sorted(tools.items()),
         "approvals": approvals,
         "timeline": [
-            (str(e.get("seq", "?") + 1 if isinstance(e.get("seq"), int) else "?"),
+            (_num(e),
              _when(e.get("ts")), str(e.get("type", "?")).replace("_", " "), _describe(e))
             for e in entries[:MAX_TIMELINE]
         ],
@@ -154,8 +231,9 @@ def render_markdown(result: VerifyResult) -> str:
     )
     parts.append("## Approvals")
     parts.append(
-        _md_table(["When", "Action", "Decision", "By", "Reason"],
-                  [(a["when"], a["what"], a["decision"], a["by"], a["reason"]) for a in r["approvals"]])
+        _md_table(["When", "Action", "Decision", "By", "Reason", "Outcome"],
+                  [(a["when"], a["what"], a["decision"], a["by"], a["reason"], a["outcome"])
+                   for a in r["approvals"]])
         if r["approvals"] else "No approvals were recorded."
     )
     parts += ["## Timeline", _md_table(["#", "When", "Type", "What happened"], r["timeline"])]
@@ -166,7 +244,7 @@ def render_markdown(result: VerifyResult) -> str:
         "**It shows:**\n\n" + "\n".join(f"- {_md_cell(p)}" for p in r["proves"]),
         "**It does not show:**\n\n" + "\n".join(f"- {_md_cell(p)}" for p in r["does_not_prove"]),
     ]
-    return "\n\n".join(parts) + "\n"
+    return safe_text("\n\n".join(parts) + "\n")
 
 
 # -- HTML ----------------------------------------------------------------
@@ -212,6 +290,9 @@ def _table(headers, rows, numeric=()) -> str:
     return f'<div class="wrap"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
 
 
+_MONO = ("Log ID", "Key fingerprint", "Log file SHA-256", "Checkpoints file SHA-256")
+
+
 def render_html(result: VerifyResult) -> str:
     r = build_report(result)
     e = escape
@@ -231,13 +312,13 @@ def render_html(result: VerifyResult) -> str:
             out.append(f'<p class="muted">…and {more} more.</p>')
     out.append('<h2>Overview</h2><div class="wrap"><table class="overview"><tbody>')
     out += [
-        f"<tr><th>{e(k)}</th><td{' class=mono' if k in ('Log ID', 'Key fingerprint') else ''}>{e(v)}</td></tr>"
+        f"<tr><th>{e(k)}</th><td{' class=mono' if k in _MONO else ''}>{e(v)}</td></tr>"
         for k, v in r["overview"]
     ]
     out.append("</tbody></table></div><h2>What the agent did</h2>")
     if r["tools"]:
-        rows = [(e(n), c["calls"], c["succeeded"], c["failed"], c["blocked"]) for n, c in r["tools"]]
-        out.append(_table(["Tool", "Calls", "Succeeded", "Failed", "Blocked"], rows, numeric=(1, 2, 3, 4)))
+        tool_rows = [(e(n), c["calls"], c["succeeded"], c["failed"], c["blocked"]) for n, c in r["tools"]]
+        out.append(_table(["Tool", "Calls", "Succeeded", "Failed", "Blocked"], tool_rows, numeric=(1, 2, 3, 4)))
     else:
         out.append("<p>No tool calls were recorded.</p>")
     out.append("<h2>Approvals</h2>")
@@ -245,14 +326,14 @@ def render_html(result: VerifyResult) -> str:
         rows = [
             (e(a["when"]), e(a["what"]),
              f'<span class="rejected">{e(a["decision"])}</span>' if a["decision"] == "rejected" else e(a["decision"]),
-             e(a["by"]), e(a["reason"]))
+             e(a["by"]), e(a["reason"]), e(a["outcome"]))
             for a in r["approvals"]
         ]
-        out.append(_table(["When", "Action", "Decision", "By", "Reason"], rows))
+        out.append(_table(["When", "Action", "Decision", "By", "Reason", "Outcome"], rows))
     else:
         out.append("<p>No approvals were recorded.</p>")
     out.append("<h2>Timeline</h2>")
-    if result.status != INTACT:
+    if r["verdict"] != INTACT:
         out.append('<p class="muted">Entries are shown as they appear in the file and may not be trustworthy.</p>')
     out.append(_table(["#", "When", "Type", "What happened"],
                       [tuple(e(c) for c in row) for row in r["timeline"]], numeric=()))
@@ -263,7 +344,7 @@ def render_html(result: VerifyResult) -> str:
     out.append("</ul><p><strong>It does not show:</strong></p><ul>")
     out += [f"<li>{e(p)}</li>" for p in r["does_not_prove"]]
     out.append("</ul></body></html>\n")
-    return "".join(out)
+    return safe_text("".join(out))
 
 
 def render(result: VerifyResult, fmt: str = "html") -> str:

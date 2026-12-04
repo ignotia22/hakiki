@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "hakiki"
-version = "0.1.0"
+dynamic = ["version"]
 description = "The tech log for AI agents: a signed, tamper-evident record of what an agent did and who approved it."
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [{ name = "David Gitau" }]
 requires-python = ">=3.10"
 dependencies = ["cryptography>=41"]
@@ -17,7 +18,6 @@ keywords = [
 ]
 classifiers = [
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -37,6 +37,7 @@ Changelog = "https://github.com/ignotia22/hakiki/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+dev = ["pytest>=7", "mypy>=1.10", "ruff>=0.6", "build", "twine"]
 
 [project.scripts]
 hakiki = "hakiki.cli:main"
@@ -44,8 +45,25 @@ hakiki = "hakiki.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.dynamic]
+version = { attr = "hakiki._version.__version__" }
+
 [tool.setuptools.package-data]
 hakiki = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.mypy]
+files = ["src/hakiki"]
+python_version = "3.10"
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
