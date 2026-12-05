@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import inspect
 import math
 import os
@@ -205,25 +206,41 @@ class Ledger:
         requires_approval: bool = False,
         approver: Callable | None = None,
     ):
-        """Decorator that records each call of a tool, its result and its approval."""
+        """Decorator that records each call of a tool, its result and its approval.
+
+        Works on plain functions, async functions, generators and async generators.
+        """
         _check_approval_options(approved_by, requires_approval, approver)
+        opts = (approved_by, requires_approval, approver)
 
         def decorate(f):
-            _check_supported(f)
-            sig = inspect.signature(f)
-            tool_name = name or f.__name__
+            sig, tool_name, kind = inspect.signature(f), name or f.__name__, _kind(f)
 
-            @functools.wraps(f)
-            def wrapper(*args, **kwargs):
-                return self._run(
-                    tool_name,
-                    lambda: f(*args, **kwargs),
-                    _bind(sig, args, kwargs),
-                    approved_by,
-                    requires_approval,
-                    approver,
-                )
+            def make(args, kwargs):
+                return lambda: f(*args, **kwargs)
 
+            wrapper: Callable
+            if kind == "async":
+
+                async def wrapper(*args, **kwargs):
+                    return await self._arun(tool_name, make(args, kwargs), _bind(sig, args, kwargs), opts)
+
+            elif kind == "gen":
+
+                def wrapper(*args, **kwargs):
+                    return self._run_gen(tool_name, make(args, kwargs), _bind(sig, args, kwargs), opts)
+
+            elif kind == "agen":
+
+                def wrapper(*args, **kwargs):
+                    return self._run_agen(tool_name, make(args, kwargs), _bind(sig, args, kwargs), opts)
+
+            else:
+
+                def wrapper(*args, **kwargs):
+                    return self._run(tool_name, make(args, kwargs), _bind(sig, args, kwargs), opts)
+
+            wrapper = functools.wraps(f)(wrapper)
             wrapper.__hakiki_ledger__ = self  # type: ignore[attr-defined]  # marks wrapped tools
             return wrapper
 
@@ -239,74 +256,196 @@ class Ledger:
         requires_approval: bool = False,
         approver: Callable | None = None,
     ):
-        """Run ``fn(**args)`` through the ledger without decorating it."""
+        """Run ``fn(**args)`` through the ledger without decorating it.
+
+        A generator function returns a generator that records as it is consumed.
+        Use :meth:`acall` for async functions.
+        """
         _check_approval_options(approved_by, requires_approval, approver)
-        _check_supported(fn)
+        kind, args = _kind(fn), dict(args or {})
+        if kind in ("async", "agen"):
+            raise TypeError("ledger.call is synchronous: use ledger.acall or the @ledger.tool decorator")
+        opts = (approved_by, requires_approval, approver)
+        if kind == "gen":
+            return self._run_gen(tool_name, lambda: fn(**args), args, opts)
+        return self._run(tool_name, lambda: fn(**args), args, opts)
+
+    async def acall(
+        self,
+        tool_name: str,
+        fn: Callable,
+        args: dict | None = None,
+        *,
+        approved_by: str | None = None,
+        requires_approval: bool = False,
+        approver: Callable | None = None,
+    ):
+        """Async version of :meth:`call`. ``fn`` may be async or not; approvers may be async."""
+        _check_approval_options(approved_by, requires_approval, approver)
+        if _kind(fn) in ("gen", "agen"):
+            raise TypeError("use the @ledger.tool decorator for generator tools")
         args = dict(args or {})
-        return self._run(tool_name, lambda: fn(**args), args, approved_by, requires_approval, approver)
+        return await self._arun(tool_name, lambda: fn(**args), args, (approved_by, requires_approval, approver))
 
-    def _run(self, tool_name, invoke, args, approved_by, requires_approval, approver):
-        approval = None
-        if requires_approval:
-            error = None
-            try:
-                decision = approver(tool_name, dict(args))
-            except Exception as exc:  # an approver that crashes is a "no"
-                decision, error = None, exc
-            if not (isinstance(decision, Approval) and decision.status == "approved"):
-                given = decision if isinstance(decision, Approval) else None
-                if given is not None:
-                    reason = given.reason
-                elif error is not None:
-                    reason = f"approver raised {type(error).__name__}"
-                else:
-                    reason = "no approval was given"
-                self._append(
-                    "approval",
-                    {"tool": tool_name, "args": self._capture(args)},
-                    approval={"status": "rejected", "by": given.by if given else None, "reason": reason},
-                )
-                raise ApprovalRejected(tool_name, given) from error
-            rec = self._append(
-                "approval",
-                {"tool": tool_name, "args": self._capture(args)},
-                approval={"status": "approved", "by": decision.by, "reason": decision.reason},
-            )
-            approval = {"status": "approved", "by": decision.by, "ref_seq": rec["seq"]}
-        elif approved_by:
-            approval = {"status": "approved", "by": approved_by, "standing": True}
+    # Each kind of tool goes through the same steps: authorise, log the call,
+    # run it, then log the result or the error.
 
-        call = self._append(
-            "tool_call", {"tool": tool_name, "args": self._capture(args)}, approval=approval
-        )
+    def _run(self, tool_name, invoke, args, opts):
+        call = self._log_call(tool_name, args, self._authorise(tool_name, args, opts))
         start = time.perf_counter()
         try:
             result = invoke()
             if inspect.isawaitable(result):
-                close = getattr(result, "close", None)
-                if callable(close):
-                    close()  # the work never started; avoid a "never awaited" warning
+                _discard(result)  # the work never started
                 raise AwaitableReturned(
-                    f"tool {tool_name!r} returned an awaitable; async tools are not supported "
-                    "in this version"
+                    f"tool {tool_name!r} returned an awaitable; use an async tool or ledger.acall"
                 )
         except Exception as exc:
-            self._append(
-                "tool_error",
-                {
-                    "tool": tool_name,
-                    "call_seq": call["seq"],
-                    "error": type(exc).__name__,
-                    "message": self._capture(str(exc)),
-                    "ms": _ms(start),
-                },
-            )
+            self._log_error(tool_name, call, exc, start)
             raise
-        self._append(
-            "tool_result",
-            {"tool": tool_name, "call_seq": call["seq"], "result": self._capture(result), "ms": _ms(start)},
-        )
+        self._log_result(tool_name, call, {"result": self._capture(result)}, start)
         return result
+
+    async def _arun(self, tool_name, invoke, args, opts):
+        call = self._log_call(tool_name, args, await self._aauthorise(tool_name, args, opts))
+        start = time.perf_counter()
+        try:
+            result = invoke()
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:
+            self._log_error(tool_name, call, exc, start)
+            raise
+        self._log_result(tool_name, call, {"result": self._capture(result)}, start)
+        return result
+
+    def _run_gen(self, tool_name, invoke, args, opts):
+        """Generator that records the call when iteration starts and the outcome when it ends."""
+        call = self._log_call(tool_name, args, self._authorise(tool_name, args, opts))
+        start, digest, count = time.perf_counter(), hashlib.sha256(), 0
+        try:
+            gen = invoke()
+            value = next(gen)
+            while True:
+                count += 1
+                digest.update(self._item_digest(value))
+                try:
+                    sent = yield value
+                except GeneratorExit:
+                    gen.close()
+                    raise
+                except BaseException as exc:  # forwarded by gen.throw()
+                    value = gen.throw(exc)
+                else:
+                    value = gen.send(sent)
+        except StopIteration as stop:
+            self._log_stream(tool_name, call, count, digest, False, start)
+            return stop.value
+        except GeneratorExit:
+            self._log_stream(tool_name, call, count, digest, True, start)
+            raise
+        except Exception as exc:
+            self._log_error(tool_name, call, exc, start, items=count)
+            raise
+
+    async def _run_agen(self, tool_name, invoke, args, opts):
+        """Async version of :meth:`_run_gen`."""
+        call = self._log_call(tool_name, args, await self._aauthorise(tool_name, args, opts))
+        start, digest, count = time.perf_counter(), hashlib.sha256(), 0
+        try:
+            agen = invoke()
+            value = await agen.__anext__()
+            while True:
+                count += 1
+                digest.update(self._item_digest(value))
+                try:
+                    sent = yield value
+                except GeneratorExit:
+                    await agen.aclose()
+                    raise
+                except BaseException as exc:  # forwarded by athrow()
+                    value = await agen.athrow(exc)
+                else:
+                    value = await agen.asend(sent)
+        except StopAsyncIteration:
+            self._log_stream(tool_name, call, count, digest, False, start)
+        except GeneratorExit:
+            self._log_stream(tool_name, call, count, digest, True, start)
+            raise
+        except Exception as exc:
+            self._log_error(tool_name, call, exc, start, items=count)
+            raise
+
+    def _authorise(self, tool_name, args, opts) -> dict | None:
+        """Ask the approver, record its decision and return the call's approval field."""
+        approved_by, requires_approval, approver = opts
+        if not requires_approval:
+            return {"status": "approved", "by": approved_by, "standing": True} if approved_by else None
+        try:
+            decision = approver(tool_name, dict(args))
+        except Exception as exc:  # an approver that crashes is a "no"
+            return self._decide(tool_name, args, None, exc)
+        if inspect.isawaitable(decision):
+            _discard(decision)
+            return self._decide(tool_name, args, None, None, "approver is async; use an async tool or ledger.acall")
+        return self._decide(tool_name, args, decision, None)
+
+    async def _aauthorise(self, tool_name, args, opts) -> dict | None:
+        approved_by, requires_approval, approver = opts
+        if not requires_approval:
+            return {"status": "approved", "by": approved_by, "standing": True} if approved_by else None
+        try:
+            decision = approver(tool_name, dict(args))
+            if inspect.isawaitable(decision):
+                decision = await decision
+        except Exception as exc:
+            return self._decide(tool_name, args, None, exc)
+        return self._decide(tool_name, args, decision, None)
+
+    def _decide(self, tool_name, args, decision, error, reason=None) -> dict:
+        data = {"tool": tool_name, "args": self._capture(args)}
+        if isinstance(decision, Approval) and decision.status == "approved":
+            rec = self._append(
+                "approval", data, approval={"status": "approved", "by": decision.by, "reason": decision.reason}
+            )
+            return {"status": "approved", "by": decision.by, "ref_seq": rec["seq"]}
+        given = decision if isinstance(decision, Approval) else None
+        if reason is None:
+            if given is not None:
+                reason = given.reason
+            elif error is not None:
+                reason = f"approver raised {type(error).__name__}"
+            else:
+                reason = "no approval was given"
+        self._append(
+            "approval", data, approval={"status": "rejected", "by": given.by if given else None, "reason": reason}
+        )
+        raise ApprovalRejected(tool_name, given) from error
+
+    def _log_call(self, tool_name, args, approval) -> dict:
+        return self._append("tool_call", {"tool": tool_name, "args": self._capture(args)}, approval=approval)
+
+    def _log_result(self, tool_name, call, outcome: dict, start: float) -> None:
+        self._append("tool_result", {"tool": tool_name, "call_seq": call["seq"], **outcome, "ms": _ms(start)})
+
+    def _log_stream(self, tool_name, call, count, digest, stopped_early, start) -> None:
+        stream = {"items": count, "items_sha256": digest.hexdigest(), "stopped_early": stopped_early}
+        self._log_result(tool_name, call, {"stream": stream}, start)
+
+    def _log_error(self, tool_name, call, exc, start, **extra) -> None:
+        data = {
+            "tool": tool_name,
+            "call_seq": call["seq"],
+            "error": type(exc).__name__,
+            "message": self._capture(str(exc)),
+            **extra,
+            "ms": _ms(start),
+        }
+        self._append("tool_error", data)
+
+    def _item_digest(self, value: Any) -> bytes:
+        """One line of a stream's items_sha256: the item's own SHA-256 and a newline."""
+        return (sha256_hex(canonical(_clean(value, self.redact))) + "\n").encode("ascii")
 
     # -- privacy ---------------------------------------------------------
 
@@ -328,12 +467,22 @@ def _check_approval_options(approved_by, requires_approval, approver):
         raise ValueError("use either approved_by or requires_approval, not both")
 
 
-def _check_supported(fn: Callable) -> None:
-    """Refuse functions whose work has not happened by the time they return."""
-    if inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn):
-        raise TypeError("async tools are not supported in this version")
+def _kind(fn: Callable) -> str:
+    """"async", "agen", "gen" or "sync"."""
+    if inspect.isasyncgenfunction(fn):
+        return "agen"
+    if inspect.iscoroutinefunction(fn):
+        return "async"
     if inspect.isgeneratorfunction(fn):
-        raise TypeError("generator tools are not supported in this version")
+        return "gen"
+    return "sync"
+
+
+def _discard(awaitable: Any) -> None:
+    """Close an awaitable that will never be awaited, to avoid a warning."""
+    close = getattr(awaitable, "close", None)
+    if callable(close):
+        close()
 
 
 def _bind(sig: inspect.Signature, args: tuple, kwargs: dict) -> dict:

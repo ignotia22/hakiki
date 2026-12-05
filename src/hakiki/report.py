@@ -73,9 +73,14 @@ def _describe(e: dict) -> str:
     if t == "tool_call":
         return f"Called {tool}" + (f", approved by {a.get('by')}" if a.get("by") else "")
     if t == "tool_result":
+        stream = _dict(d.get("stream"))
+        if stream:
+            how = "stopped early" if stream.get("stopped_early") else "finished"
+            return f"{tool} {how} after {stream.get('items', '?')} items" + (f" in {d['ms']} ms" if "ms" in d else "")
         return f"{tool} finished" + (f" in {d['ms']} ms" if "ms" in d else "")
     if t == "tool_error":
-        return f"{tool} failed with {d.get('error', 'an error')}"
+        after = f" after {d['items']} items" if "items" in d else ""
+        return f"{tool} failed with {d.get('error', 'an error')}{after}"
     if t == "approval":
         what = d.get("action") or tool
         who = a.get("by") or "No one"
