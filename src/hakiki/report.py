@@ -188,6 +188,7 @@ def build_report(result: VerifyResult, generated: datetime | None = None) -> dic
         "verdict": result.status,
         "explanation": result.explanation,
         "problems": result.problems,
+        "warnings": list(result.warnings),
         "overview": [
             ("Agent", distinct("agent")),
             ("Model", distinct("model")),
@@ -218,6 +219,9 @@ def build_report(result: VerifyResult, generated: datetime | None = None) -> dic
 # -- Markdown ------------------------------------------------------------
 
 
+_WARNINGS_NOTE = "These do not change the verdict, but are worth a look."
+
+
 def _md_cell(s) -> str:
     s = str(s).replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -234,6 +238,9 @@ def render_markdown(result: VerifyResult) -> str:
     parts = ["# Hakiki report", f"## Verdict: {r['verdict']}", _md_cell(r["explanation"])]
     if r["problems"]:
         parts.append("**Problems found:**\n\n" + "\n".join(f"- {_md_cell(p)}" for p in r["problems"][:50]))
+    if r["warnings"]:
+        parts += ["## Warnings", _md_cell(_WARNINGS_NOTE)]
+        parts.append("\n".join(f"- {_md_cell(w)}" for w in r["warnings"][:50]))
     parts += ["## Overview", _md_table(["", ""], r["overview"])]
     parts.append("## What the agent did")
     parts.append(
@@ -322,6 +329,9 @@ def render_html(result: VerifyResult) -> str:
         out.append(f"<h2>Problems found</h2><ul>{items}</ul>")
         if more > 0:
             out.append(f'<p class="muted">…and {more} more.</p>')
+    if r["warnings"]:
+        items = "".join(f"<li>{e(w)}</li>" for w in r["warnings"][:50])
+        out.append(f'<h2>Warnings</h2><p class="muted">{e(_WARNINGS_NOTE)}</p><ul>{items}</ul>')
     out.append('<h2>Overview</h2><div class="wrap"><table class="overview"><tbody>')
     out += [
         f"<tr><th>{e(k)}</th><td{' class=mono' if k in _MONO else ''}>{e(v)}</td></tr>"

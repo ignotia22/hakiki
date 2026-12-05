@@ -30,6 +30,7 @@ from .entry import (
 )
 from .hooks import CheckpointHookError
 from .keys import as_signer, key_id, signer_public_key
+from .verify import INTACT, verify
 
 _MAX_DEPTH = 32
 
@@ -81,6 +82,15 @@ class ApprovalGrant(dict):
 _ACTIVE_GRANT: contextvars.ContextVar[ApprovalGrant | None] = contextvars.ContextVar("hakiki_grant", default=None)
 
 
+class LogVerificationError(ValueError):
+    """Raised by ``Ledger(verify_on_open=True)`` when the existing log does not verify."""
+
+    def __init__(self, result):
+        self.result = result
+        detail = f": {result.problems[0]}" if result.problems else ""
+        super().__init__(f"the existing log is {result.status}{detail}; refusing to continue it")
+
+
 class LogChangedError(RuntimeError):
     """Raised when the log file was changed by something other than this Ledger."""
 
@@ -114,6 +124,7 @@ class Ledger:
         checkpoint_path=None,
         on_checkpoint: Callable[[dict], Any] | None = None,
         on_checkpoint_error: str = "record",
+        verify_on_open: bool = False,
     ):
         if capture not in ("hash", "full"):
             raise ValueError('capture must be "hash" or "full"')
@@ -140,6 +151,8 @@ class Ledger:
         self._since_checkpoint = 0
         self._in_hook = False
 
+        if verify_on_open and _file_size(self.path) > 0:
+            self._verify_existing()
         last = _last_entry(self.path)
         self._size = _file_size(self.path)
         if last is None:
@@ -148,6 +161,12 @@ class Ledger:
             if last.get("key_id") != self.key_id:
                 raise ValueError(f"{self.path} was written with a different key")
             self.log_id, self._seq, self._head = last["log_id"], last["seq"], last["hash"]
+
+    def _verify_existing(self) -> None:
+        cps = self.checkpoint_path if self.checkpoint_path is not None and self.checkpoint_path.exists() else None
+        result = verify(self.path, self.public_key, cps)
+        if result.status != INTACT:
+            raise LogVerificationError(result)
 
     # -- writing ---------------------------------------------------------
 

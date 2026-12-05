@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ class VerifyResult:
     key_id: str = ""
     log_sha256: str = ""
     checkpoints_sha256: str = ""
+    warnings: list = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -134,6 +136,39 @@ def _entry_problems(i: int, entry: dict, prev: dict | None, public_key, kid: str
     return out
 
 
+def _parse_time(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _warnings(entries: list, last_checkpoint: int | None) -> list:
+    """Things worth a reader's attention that do not change the verdict."""
+    out, previous = [], None
+    for i, entry in enumerate(entries):
+        when = _parse_time(entry.get("ts"))
+        if when is None:
+            out.append(f"entry {i + 1}: its time {_short(entry.get('ts'))} cannot be read")
+        elif previous is not None and when < previous[1]:
+            out.append(
+                f"entry {i + 1}: its time is earlier than entry {previous[0] + 1}'s (the clock may have gone backwards)"
+            )
+        if when is not None:
+            previous = (i, when)
+    if last_checkpoint is not None:
+        after = [e for e in entries[last_checkpoint + 1 :] if e.get("type") != "checkpoint"]
+        if after:
+            noun = "entry comes" if len(after) == 1 else "entries come"
+            out.append(
+                f"{len(after)} {noun} after the last checkpoint (entry {last_checkpoint + 1}), "
+                "so deleting them would not be detected"
+            )
+    return out
+
+
 def verify(log_path, public_key, checkpoints=None) -> VerifyResult:
     """Verify a log against a public key supplied by the caller.
 
@@ -152,7 +187,7 @@ def verify(log_path, public_key, checkpoints=None) -> VerifyResult:
             tampered.append(f"entry {i + 1}: is malformed and could not be checked")
 
     incomplete: list = []
-    checked, cps_sha = 0, ""
+    checked, cps_sha, last_checkpoint = 0, "", None
     if not entries:
         incomplete.append("the log has no entries")
     if checkpoints is not None:
@@ -172,6 +207,8 @@ def verify(log_path, public_key, checkpoints=None) -> VerifyResult:
                 continue  # a checkpoint for another log in the same file
             checked += 1
             seq = cp["seq"]
+            if seq < len(entries):
+                last_checkpoint = max(seq, last_checkpoint if last_checkpoint is not None else -1)
             if seq >= len(entries):
                 incomplete.append(
                     f"checkpoint {n} shows the log reached {seq + 1} entries, "
@@ -186,4 +223,6 @@ def verify(log_path, public_key, checkpoints=None) -> VerifyResult:
             incomplete.append("none of the checkpoints belong to this log (it may have been replaced)")
 
     status = TAMPERED if tampered else INCOMPLETE if incomplete else INTACT
-    return VerifyResult(status, tampered + incomplete, entries, checked, kid, sha256_hex(data), cps_sha)
+    result = VerifyResult(status, tampered + incomplete, entries, checked, kid, sha256_hex(data), cps_sha)
+    result.warnings = _warnings(entries, last_checkpoint)
+    return result

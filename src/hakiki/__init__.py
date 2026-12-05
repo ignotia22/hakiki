@@ -16,7 +16,7 @@ from .keys import (
     save_private_key,
     save_public_key,
 )
-from .ledger import Approval, ApprovalGrant, ApprovalRejected, Ledger, LogChangedError
+from .ledger import Approval, ApprovalGrant, ApprovalRejected, Ledger, LogChangedError, LogVerificationError
 from .verify import INCOMPLETE, INTACT, TAMPERED, VerifyResult, verify
 
 __all__ = [
@@ -25,6 +25,7 @@ __all__ = [
     "ApprovalRejected",
     "ApprovalGrant",
     "LogChangedError",
+    "LogVerificationError",
     "CheckpointHookError",
     "webhook",
     "generate_keypair",
