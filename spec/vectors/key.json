@@ -1,0 +1,8 @@
+{
+  "warning": "Published test key. Never use it for a real log.",
+  "seed_text": "hakiki test vectors: published key, never use it for real logs",
+  "private_key_hex": "6e941bad9037bc17b7480d35c676bba93b5c3c1c9f33a984e7053c30f7c988b8",
+  "public_key_hex": "6aa182bcfc7536d60134d0eef2cb1e14db0ae9d0220e68479f9353bf48b101ee",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAaqGCvPx1NtYBNNDu8sseFNsK6dAiDmhHn5NTv0ixAe4=\n-----END PUBLIC KEY-----\n",
+  "key_id": "25dd5abaf1d4585b"
+}
