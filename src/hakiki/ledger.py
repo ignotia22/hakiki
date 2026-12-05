@@ -26,6 +26,7 @@ from .entry import (
     sign_entry,
     utc_now,
 )
+from .hooks import CheckpointHookError
 from .keys import as_signer, key_id, signer_public_key
 
 _MAX_DEPTH = 32
@@ -90,14 +91,21 @@ class Ledger:
         redact: Iterable[str] = (),
         checkpoint_every: int | None = None,
         checkpoint_path=None,
+        on_checkpoint: Callable[[dict], Any] | None = None,
+        on_checkpoint_error: str = "record",
     ):
         if capture not in ("hash", "full"):
             raise ValueError('capture must be "hash" or "full"')
         if checkpoint_every is not None:
             if checkpoint_every < 1:
                 raise ValueError("checkpoint_every must be a positive integer")
-            if checkpoint_path is None:
-                raise ValueError("checkpoint_every needs a checkpoint_path")
+            if checkpoint_path is None and on_checkpoint is None:
+                raise ValueError("checkpoint_every needs a checkpoint_path or on_checkpoint")
+        if on_checkpoint is not None and not callable(on_checkpoint):
+            raise TypeError("on_checkpoint must be a function that takes a checkpoint dict")
+        if on_checkpoint_error not in ("record", "raise"):
+            raise ValueError('on_checkpoint_error must be "record" or "raise"')
+        self.on_checkpoint, self.on_checkpoint_error = on_checkpoint, on_checkpoint_error
         self.path = Path(path)
         self._key = as_signer(key)
         self.public_key = signer_public_key(self._key)
@@ -109,6 +117,7 @@ class Ledger:
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
         self._lock = threading.RLock()
         self._since_checkpoint = 0
+        self._in_hook = False
 
         last = _last_entry(self.path)
         self._size = _file_size(self.path)
@@ -129,7 +138,7 @@ class Ledger:
                 "refusing to append. Use one Ledger per log file."
             )
 
-    def _append(self, type_: str, data: Any, approval: dict | None = None) -> dict:
+    def _append(self, type_: str, data: Any, approval: dict | None = None, *, count: bool = True) -> dict:
         with self._lock:
             self._check_unchanged()
             entry: dict = {
@@ -159,7 +168,7 @@ class Ledger:
                 os.fsync(f.fileno())
             self._size += len(line)
             self._seq, self._head = entry["seq"], entry["hash"]
-            if type_ != "checkpoint" and self.checkpoint_every:
+            if count and type_ != "checkpoint" and self.checkpoint_every and not self._in_hook:
                 self._since_checkpoint += 1
                 if self._since_checkpoint >= self.checkpoint_every:
                     self.checkpoint()
@@ -179,22 +188,43 @@ class Ledger:
         )
 
     def checkpoint(self, path=None) -> dict:
-        """Write a signed checkpoint of the current head to the checkpoints file."""
+        """Write a signed checkpoint of the current head and pass it to the hook, if any."""
         path = Path(path) if path is not None else self.checkpoint_path
-        if path is None:
-            raise ValueError("no checkpoint path: pass one here or to Ledger(checkpoint_path=...)")
+        if path is None and self.on_checkpoint is None:
+            raise ValueError("no checkpoint path or hook: pass a path here, or checkpoint_path or on_checkpoint")
         with self._lock:
             self._check_unchanged()
             if self._seq < 0:
                 raise ValueError("cannot checkpoint an empty log")
             cp = make_checkpoint(self.log_id, self._seq, self._head, self._key)
-            append_checkpoint(cp, path)
+            if path is not None:
+                append_checkpoint(cp, path)
             self._since_checkpoint = 0
             self._append(
                 "checkpoint",
-                {"seq": cp["seq"], "head_hash": cp["head_hash"], "file": path.name},
+                {"seq": cp["seq"], "head_hash": cp["head_hash"], "file": path.name if path else None},
             )
+            if self.on_checkpoint is not None:
+                self._run_hook(cp)
             return cp
+
+    def _run_hook(self, cp: dict) -> None:
+        """Call the checkpoint hook; record or raise its failure. Called with the lock held."""
+        self._in_hook = True
+        try:
+            self.on_checkpoint(dict(cp))  # type: ignore[misc]
+        except Exception as exc:
+            if self.on_checkpoint_error == "raise":
+                raise CheckpointHookError(f"checkpoint hook failed: {type(exc).__name__}") from exc
+            failure = {
+                "message": "checkpoint hook failed",
+                "event": "checkpoint_hook_failed",
+                "error": type(exc).__name__,  # not the message, which may hold a URL or token
+                "checkpoint_seq": cp["seq"],
+            }
+            self._append("note", failure, count=False)
+        finally:
+            self._in_hook = False
 
     # -- tools -----------------------------------------------------------
 

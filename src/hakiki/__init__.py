@@ -6,6 +6,7 @@ who approved each action.
 
 from ._version import __version__
 from .checkpoint import make_checkpoint, read_checkpoints
+from .hooks import CheckpointHookError, webhook
 from .keys import (
     Signer,
     generate_keypair,
@@ -23,6 +24,8 @@ __all__ = [
     "Approval",
     "ApprovalRejected",
     "LogChangedError",
+    "CheckpointHookError",
+    "webhook",
     "generate_keypair",
     "Signer",
     "verify",
