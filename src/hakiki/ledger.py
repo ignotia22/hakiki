@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import hashlib
 import inspect
@@ -58,6 +60,25 @@ class ApprovalRejected(Exception):
             if approval.reason:
                 detail += f": {approval.reason}"
         super().__init__(f"tool {tool!r} did not run: {detail}")
+
+
+class ApprovalGrant(dict):
+    """The approval entry returned by :meth:`Ledger.approve`.
+
+    It is still the entry dict, as in 0.1, and can also authorise later tool
+    calls: pass it as ``approval=`` to :meth:`Ledger.call` or use
+    :meth:`Ledger.using`. The calls record which approval they ran under.
+    """
+
+    seq: int
+    status: str
+    by: str
+    tool: str | None
+    uses_left: int
+    ledger: Ledger
+
+
+_ACTIVE_GRANT: contextvars.ContextVar[ApprovalGrant | None] = contextvars.ContextVar("hakiki_grant", default=None)
 
 
 class LogChangedError(RuntimeError):
@@ -178,14 +199,82 @@ class Ledger:
         """Record a free-form note. Notes are stored as given (they are not hashed)."""
         return self._append("note", {"message": _clean(message, self.redact)})
 
-    def approve(self, action: str, by: str, *, status: str = "approved", reason: str = "") -> dict:
-        """Record a human approval (or rejection) made outside a tool call."""
+    def approve(
+        self,
+        action: str,
+        by: str,
+        *,
+        status: str = "approved",
+        reason: str = "",
+        tool: str | None = None,
+        uses: int = 1,
+    ) -> ApprovalGrant:
+        """Record a human approval (or rejection) made outside a tool call.
+
+        The returned grant can authorise up to ``uses`` later tool calls, of
+        ``tool`` only if it is given. See :meth:`using`.
+        """
+        if not isinstance(uses, int) or isinstance(uses, bool) or uses < 1:
+            raise ValueError("uses must be a positive integer")
         decision = Approval(status=status, by=by, reason=reason)
-        return self._append(
+        data: dict = {"action": action}
+        if tool is not None:
+            data["for_tool"] = tool
+        if uses != 1:  # single use is the default, so 0.1-style entries stay unchanged
+            data["uses"] = uses
+        entry = self._append(
             "approval",
-            {"action": action},
+            data,
             approval={"status": decision.status, "by": decision.by, "reason": decision.reason},
         )
+        grant = ApprovalGrant(entry)
+        grant.seq, grant.status, grant.by, grant.tool = entry["seq"], decision.status, by, tool
+        grant.uses_left, grant.ledger = uses, self
+        return grant
+
+    @contextlib.contextmanager
+    def using(self, grant: ApprovalGrant):
+        """Run the tool calls inside the ``with`` block under ``grant``."""
+        self._check_grant(grant)
+        token = _ACTIVE_GRANT.set(grant)
+        try:
+            yield grant
+        finally:
+            _ACTIVE_GRANT.reset(token)
+
+    def _check_grant(self, grant: Any) -> None:
+        if not isinstance(grant, ApprovalGrant):
+            raise TypeError("approval must be the grant returned by ledger.approve()")
+        if grant.ledger is not self:
+            raise ValueError("this approval was recorded in another log")
+
+    def _current_grant(self, explicit: ApprovalGrant | None) -> ApprovalGrant | None:
+        if explicit is not None:
+            self._check_grant(explicit)
+            return explicit
+        grant = _ACTIVE_GRANT.get()
+        return grant if grant is not None and grant.ledger is self else None
+
+    def _use_grant(self, tool_name: str, args: dict, grant: ApprovalGrant) -> dict:
+        """Spend one use of ``grant`` on this call, or record why it cannot be used."""
+        with self._lock:
+            where = f"the approval at entry {grant.seq + 1}"
+            if grant.status != "approved":
+                reason = f"{where} is a rejection"
+            elif grant.tool is not None and grant.tool != tool_name:
+                reason = f"{where} is for {grant.tool}"
+            elif grant.uses_left < 1:
+                reason = f"{where} has already been used"
+            else:
+                grant.uses_left -= 1
+                return {"status": "approved", "by": grant.by, "ref_seq": grant.seq}
+            refusal = Approval("rejected", by=grant.by, reason=reason)
+            self._append(
+                "approval",
+                {"tool": tool_name, "args": self._capture(args)},
+                approval={"status": "rejected", "by": grant.by, "reason": reason},
+            )
+            raise ApprovalRejected(tool_name, refusal)
 
     def checkpoint(self, path=None) -> dict:
         """Write a signed checkpoint of the current head and pass it to the hook, if any."""
@@ -254,22 +343,26 @@ class Ledger:
             if kind == "async":
 
                 async def wrapper(*args, **kwargs):
-                    return await self._arun(tool_name, make(args, kwargs), _bind(sig, args, kwargs), opts)
+                    grant = self._current_grant(None)
+                    return await self._arun(tool_name, make(args, kwargs), _bind(sig, args, kwargs), opts, grant)
 
             elif kind == "gen":
 
                 def wrapper(*args, **kwargs):
-                    return self._run_gen(tool_name, make(args, kwargs), _bind(sig, args, kwargs), opts)
+                    grant = self._current_grant(None)  # taken now, not when iteration starts
+                    return self._run_gen(tool_name, make(args, kwargs), _bind(sig, args, kwargs), opts, grant)
 
             elif kind == "agen":
 
                 def wrapper(*args, **kwargs):
-                    return self._run_agen(tool_name, make(args, kwargs), _bind(sig, args, kwargs), opts)
+                    grant = self._current_grant(None)
+                    return self._run_agen(tool_name, make(args, kwargs), _bind(sig, args, kwargs), opts, grant)
 
             else:
 
                 def wrapper(*args, **kwargs):
-                    return self._run(tool_name, make(args, kwargs), _bind(sig, args, kwargs), opts)
+                    grant = self._current_grant(None)
+                    return self._run(tool_name, make(args, kwargs), _bind(sig, args, kwargs), opts, grant)
 
             wrapper = functools.wraps(f)(wrapper)
             wrapper.__hakiki_ledger__ = self  # type: ignore[attr-defined]  # marks wrapped tools
@@ -286,6 +379,7 @@ class Ledger:
         approved_by: str | None = None,
         requires_approval: bool = False,
         approver: Callable | None = None,
+        approval: ApprovalGrant | None = None,
     ):
         """Run ``fn(**args)`` through the ledger without decorating it.
 
@@ -296,10 +390,10 @@ class Ledger:
         kind, args = _kind(fn), dict(args or {})
         if kind in ("async", "agen"):
             raise TypeError("ledger.call is synchronous: use ledger.acall or the @ledger.tool decorator")
-        opts = (approved_by, requires_approval, approver)
+        opts, grant = (approved_by, requires_approval, approver), self._current_grant(approval)
         if kind == "gen":
-            return self._run_gen(tool_name, lambda: fn(**args), args, opts)
-        return self._run(tool_name, lambda: fn(**args), args, opts)
+            return self._run_gen(tool_name, lambda: fn(**args), args, opts, grant)
+        return self._run(tool_name, lambda: fn(**args), args, opts, grant)
 
     async def acall(
         self,
@@ -310,19 +404,20 @@ class Ledger:
         approved_by: str | None = None,
         requires_approval: bool = False,
         approver: Callable | None = None,
+        approval: ApprovalGrant | None = None,
     ):
         """Async version of :meth:`call`. ``fn`` may be async or not; approvers may be async."""
         _check_approval_options(approved_by, requires_approval, approver)
         if _kind(fn) in ("gen", "agen"):
             raise TypeError("use the @ledger.tool decorator for generator tools")
-        args = dict(args or {})
-        return await self._arun(tool_name, lambda: fn(**args), args, (approved_by, requires_approval, approver))
+        args, grant = dict(args or {}), self._current_grant(approval)
+        return await self._arun(tool_name, lambda: fn(**args), args, (approved_by, requires_approval, approver), grant)
 
     # Each kind of tool goes through the same steps: authorise, log the call,
     # run it, then log the result or the error.
 
-    def _run(self, tool_name, invoke, args, opts):
-        call = self._log_call(tool_name, args, self._authorise(tool_name, args, opts))
+    def _run(self, tool_name, invoke, args, opts, grant=None):
+        call = self._log_call(tool_name, args, self._authorise(tool_name, args, opts, grant))
         start = time.perf_counter()
         try:
             result = invoke()
@@ -337,8 +432,8 @@ class Ledger:
         self._log_result(tool_name, call, {"result": self._capture(result)}, start)
         return result
 
-    async def _arun(self, tool_name, invoke, args, opts):
-        call = self._log_call(tool_name, args, await self._aauthorise(tool_name, args, opts))
+    async def _arun(self, tool_name, invoke, args, opts, grant=None):
+        call = self._log_call(tool_name, args, await self._aauthorise(tool_name, args, opts, grant))
         start = time.perf_counter()
         try:
             result = invoke()
@@ -350,9 +445,9 @@ class Ledger:
         self._log_result(tool_name, call, {"result": self._capture(result)}, start)
         return result
 
-    def _run_gen(self, tool_name, invoke, args, opts):
+    def _run_gen(self, tool_name, invoke, args, opts, grant=None):
         """Generator that records the call when iteration starts and the outcome when it ends."""
-        call = self._log_call(tool_name, args, self._authorise(tool_name, args, opts))
+        call = self._log_call(tool_name, args, self._authorise(tool_name, args, opts, grant))
         start, digest, count = time.perf_counter(), hashlib.sha256(), 0
         try:
             gen = invoke()
@@ -379,9 +474,9 @@ class Ledger:
             self._log_error(tool_name, call, exc, start, items=count)
             raise
 
-    async def _run_agen(self, tool_name, invoke, args, opts):
+    async def _run_agen(self, tool_name, invoke, args, opts, grant=None):
         """Async version of :meth:`_run_gen`."""
-        call = self._log_call(tool_name, args, await self._aauthorise(tool_name, args, opts))
+        call = self._log_call(tool_name, args, await self._aauthorise(tool_name, args, opts, grant))
         start, digest, count = time.perf_counter(), hashlib.sha256(), 0
         try:
             agen = invoke()
@@ -407,8 +502,13 @@ class Ledger:
             self._log_error(tool_name, call, exc, start, items=count)
             raise
 
-    def _authorise(self, tool_name, args, opts) -> dict | None:
-        """Ask the approver, record its decision and return the call's approval field."""
+    def _authorise(self, tool_name, args, opts, grant=None) -> dict | None:
+        """Ask the approver, record its decision and return the call's approval field.
+
+        An explicit grant from :meth:`approve` stands in for the approver.
+        """
+        if grant is not None:
+            return self._use_grant(tool_name, args, grant)
         approved_by, requires_approval, approver = opts
         if not requires_approval:
             return {"status": "approved", "by": approved_by, "standing": True} if approved_by else None
@@ -421,7 +521,9 @@ class Ledger:
             return self._decide(tool_name, args, None, None, "approver is async; use an async tool or ledger.acall")
         return self._decide(tool_name, args, decision, None)
 
-    async def _aauthorise(self, tool_name, args, opts) -> dict | None:
+    async def _aauthorise(self, tool_name, args, opts, grant=None) -> dict | None:
+        if grant is not None:
+            return self._use_grant(tool_name, args, grant)
         approved_by, requires_approval, approver = opts
         if not requires_approval:
             return {"status": "approved", "by": approved_by, "standing": True} if approved_by else None

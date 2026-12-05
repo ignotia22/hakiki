@@ -106,7 +106,7 @@ def _outcomes(entries: list):
         a = _dict(e.get("approval"))
         ref, call_seq = _seq({"seq": a.get("ref_seq")}), _seq({"seq": d.get("call_seq")})
         if e.get("type") == "tool_call" and ref is not None:
-            calls_by_approval.setdefault(ref, e)
+            calls_by_approval.setdefault(ref, []).append(e)
         if e.get("type") in ("tool_result", "tool_error") and call_seq is not None:
             results_by_call.setdefault(call_seq, e)
     call_seqs = [n for e in entries if e.get("type") == "tool_call" for n in [_seq(e)] if n is not None]
@@ -127,9 +127,16 @@ def _outcomes(entries: list):
         if "tool" in d:  # decided before a tool call
             if a.get("status") != "approved":
                 return "Blocked. No tool call recorded."
-            call = calls_by_approval.get(seq)
-            return of_call(call) if call else "No tool call recorded after this approval."
-        # recorded by hand with ledger.approve(): not linked to any tool call
+            linked = calls_by_approval.get(seq)
+            return of_call(linked[0]) if linked else "No tool call recorded after this approval."
+        # recorded by hand with ledger.approve(): linked to calls that used it, if any
+        linked = calls_by_approval.get(seq) if a.get("status") == "approved" else None
+        if linked and len(linked) == 1:
+            return of_call(linked[0])
+        if linked:
+            numbers = [_num(c) for c in linked]
+            listed = ", ".join(numbers[:-1]) + " and " + numbers[-1]
+            return f"Linked to {len(linked)} tool calls (entries {listed})."
         word = "approval" if a.get("status") == "approved" else "decision"
         if seq is not None and any(s > seq for s in call_seqs):
             return "Not linked to a tool call. See the timeline for later calls."
@@ -162,7 +169,7 @@ def build_report(result: VerifyResult, generated: datetime | None = None) -> dic
                 tools[tool]["blocked"] += 1
             approvals.append({
                 "when": _when(e.get("ts")),
-                "what": str(d.get("action") or tool),
+                "what": str(d.get("action") or tool) + (f" (for {d['for_tool']})" if d.get("for_tool") else ""),
                 "decision": str(a.get("status", "?")),
                 "by": str(a.get("by") or "—"),
                 "reason": str(a.get("reason") or ""),

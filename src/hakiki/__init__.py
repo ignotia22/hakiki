@@ -16,13 +16,14 @@ from .keys import (
     save_private_key,
     save_public_key,
 )
-from .ledger import Approval, ApprovalRejected, Ledger, LogChangedError
+from .ledger import Approval, ApprovalGrant, ApprovalRejected, Ledger, LogChangedError
 from .verify import INCOMPLETE, INTACT, TAMPERED, VerifyResult, verify
 
 __all__ = [
     "Ledger",
     "Approval",
     "ApprovalRejected",
+    "ApprovalGrant",
     "LogChangedError",
     "CheckpointHookError",
     "webhook",
