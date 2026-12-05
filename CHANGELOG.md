@@ -4,6 +4,56 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-05
+
+Async agents, keys kept off the agent's machine, checkpoints sent off the
+machine, and approvals linked to the calls they allow. The log format is
+unchanged: logs written by 0.1.x verify with 0.2, and logs written by 0.2
+verify with 0.1.x.
+
+### Added
+
+- **Async and streaming tools.** The decorator works on async functions,
+  generators and async generators. `ledger.acall` runs async and plain
+  functions, approvers may be async for async tools, and
+  `arun_openai_tool_calls` and `arun_anthropic_tool_uses` are async
+  versions of the integration helpers. A generator's result records the
+  number of items, a SHA-256 over them and whether it stopped early.
+- **Signers.** `Ledger(key=...)` accepts any object with `sign()` and
+  `public_key_bytes()`, such as a KMS or HSM client or a separate signing
+  process. It is checked when the ledger opens. `Ledger.public_key` gives
+  the key to verify against.
+- **Checkpoint hooks.** `Ledger(on_checkpoint=fn)` passes each checkpoint
+  to `fn` as it is made, and `hakiki.hooks.webhook(url)` POSTs it as JSON.
+  With a hook, a local checkpoints file is optional. A failing hook is
+  recorded in the log, or raises `CheckpointHookError` with
+  `on_checkpoint_error="raise"`.
+- **Approval linking.** `ledger.approve()` returns an `ApprovalGrant` that
+  authorises later calls through `ledger.call(..., approval=grant)` or
+  `with ledger.using(grant):`. Grants are single use by default, take
+  `uses=N`, and can be limited to one tool with `tool=`. Reports show the
+  sign-off and the call it allowed as one row.
+- **Warnings.** `VerifyResult.warnings` lists timestamps that go backwards
+  or cannot be read, and entries written after the last checkpoint. They
+  do not change the verdict. The CLI prints them and reports list them.
+- **`Ledger(verify_on_open=True)`** refuses to continue a log that does
+  not verify, raising `LogVerificationError`.
+- **Format specification** in `docs/FORMAT.md`, deterministic test vectors
+  in `spec/vectors/` with a published test key, and a threat model in
+  `docs/THREAT_MODEL.md`.
+
+### Changed
+
+- `ledger.call` raises `TypeError` for async functions and async
+  generators: use `ledger.acall` or the decorator. Generator functions are
+  now supported and no longer refused.
+- A plain tool whose approver is async is blocked, with the reason
+  recorded, since the decision cannot be awaited there.
+- `ledger.approve()` returns an `ApprovalGrant`. It is still the entry
+  dict, so code that reads it keeps working.
+- The approvals table describes linked calls, streams and grants that
+  were refused.
+
 ## [0.1.1] - 2026-12-03
 
 Fixes from an outside review of 0.1.0, so that verdicts and reports never say
@@ -87,5 +137,6 @@ First public release.
 - Examples: `quickstart.py`, `approvals.py`, `tamper_demo.py`.
 - CI on Python 3.10 to 3.13 on Ubuntu, macOS and Windows.
 
+[0.2.0]: https://github.com/ignotia22/hakiki/releases/tag/v0.2.0
 [0.1.1]: https://github.com/ignotia22/hakiki/releases/tag/v0.1.1
 [0.1.0]: https://github.com/ignotia22/hakiki/releases/tag/v0.1.0

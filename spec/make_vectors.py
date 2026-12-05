@@ -166,7 +166,7 @@ def main() -> None:
                          "checkpoints": cps_path, "expected": result.status, "warnings": result.warnings})
     files["manifest.json"] = manifest
     for name, obj in files.items():
-        (OUT / name).write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        (OUT / name).write_bytes((json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
     print(f"wrote {len(manifest)} cases to {OUT}", file=sys.stderr)
 
 

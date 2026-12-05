@@ -63,7 +63,7 @@ Case 3 is a miss. Deleting entries from the end leaves a valid chain, so a hash 
 
 **For agent builders.** Create a `Ledger` and decorate your tools. There is no daemon, proxy or server to run. CI tests every push on Python 3.10 to 3.13 on Linux, macOS and Windows.
 
-**For engineers.** The package is small enough to read in an evening (`wc -l src/hakiki/*.py`) and depends only on `cryptography`. It uses SHA-256, Ed25519 and canonical JSON. The test suite attacks the log with edits, deletions, reordering, insertions, forged signatures, wrong keys, truncation, rewritten history and tampered checkpoints, and a fuzz test applies 600 random mutations to a valid log. One test documents the attack it misses without a checkpoint.
+**For engineers.** The package is 2,031 lines (`wc -l src/hakiki/*.py`) and depends only on `cryptography`. It uses SHA-256, Ed25519 and canonical JSON. The test suite attacks the log with edits, deletions, reordering, insertions, forged signatures, wrong keys, truncation, rewritten history and tampered checkpoints, and a fuzz test applies 600 random mutations to a valid log. One test documents the attack it misses without a checkpoint. The format is specified in [`docs/FORMAT.md`](https://github.com/ignotia22/hakiki/blob/main/docs/FORMAT.md), with test vectors and a second verifier written from the spec alone, and [`docs/THREAT_MODEL.md`](https://github.com/ignotia22/hakiki/blob/main/docs/THREAT_MODEL.md) says which attacks it stops.
 
 ## Quickstart
 
@@ -122,9 +122,25 @@ tool_results = run_anthropic_tool_uses(ledger, response, {"lookup_order": lookup
 
 `run_openai_tool_calls` handles OpenAI Chat Completions and Responses API responses. `run_anthropic_tool_uses` handles Anthropic Messages responses. Both accept SDK objects or plain dicts, and neither SDK is a dependency. Tool errors and rejected approvals are recorded and returned to the model as error results, so the agent loop keeps going.
 
-A tool with no parameters works too: empty or `null` arguments, which several providers send, are treated as no arguments.
+A tool with no parameters works too: empty or `null` arguments, which several providers send, are treated as no arguments. For async agents, `arun_openai_tool_calls` and `arun_anthropic_tool_uses` do the same and accept async tools.
 
 `run_openai_tool_calls` also accepts the raw JSON body of a chat-completions response. That is the format servers with an OpenAI-compatible API return, Ollama and vLLM among them. [`test_openai_compatible_chat_completions_json`](https://github.com/ignotia22/hakiki/blob/main/tests/test_integrations.py) checks a body in that format. The integration tests use fake responses and make no network calls. They check the format and do not run against any provider's service.
+
+### Async and streaming tools
+
+The decorator works on async functions, generators and async generators as well as plain functions. Use `ledger.acall` where you would use `ledger.call` in async code.
+
+```python
+@ledger.tool
+async def fetch_order(order_id):
+    return await orders.get(order_id)
+
+@ledger.tool
+def export_rows(query):           # a generator: logged when iteration starts
+    yield from db.stream(query)
+```
+
+A generator's call is recorded when iteration starts. When it ends, the result records how many items it produced, a SHA-256 over them and whether it stopped early. An exception is recorded as an error with the item count.
 
 ## Approvals
 
@@ -149,7 +165,17 @@ ledger.approve("refund 950 on A-1002", by="manager@example.com")   # recorded by
 
 With `requires_approval=True`, the tool runs only when the approver returns `Approval("approved", ...)`. A rejection, no answer, any other return value or an approver that raises all count as no. The decision is logged, the tool does not run, and `ApprovalRejected` is raised.
 
-In the report, each approval has an Outcome that says only what the log shows: the tool call it led to and whether it succeeded, or that no call was recorded. `ledger.approve` records a decision made outside the agent, so it is not linked to any tool call, and the report says so rather than implying the action happened.
+A sign-off recorded by hand can authorise the exact call it was for. `ledger.approve` returns a grant: pass it to `ledger.call(..., approval=grant)`, or wrap decorated tools in `with ledger.using(grant):`.
+
+```python
+grant = ledger.approve("refund 950 on A-1002", by="manager@example.com", tool="issue_refund")
+with ledger.using(grant):
+    issue_refund("A-1002", amount=950)
+```
+
+A grant is single use unless you pass `uses=N`, and `tool=` limits it to one tool. Using a rejection, a spent grant or a grant for another tool is blocked and recorded, and the tool does not run. An explicit grant stands in for the tool's approver.
+
+In the report, each approval has an Outcome that says only what the log shows: the tool call it led to and whether it succeeded, or that no call was recorded. A sign-off made with `ledger.approve` and never used shows "No tool call recorded after this approval", rather than implying the action happened.
 
 ## Privacy
 
@@ -185,7 +211,33 @@ A checkpoint only protects you if it is stored where the agent's operator cannot
 - commit it to a separate repository the operator cannot rewrite
 - copy it to separate storage with versioning or write-once retention
 
-Protection reaches the latest checkpoint held somewhere safe. Entries written after it can still be dropped unnoticed.
+The ledger can send each checkpoint off the machine as it is made. With a hook, a local checkpoints file is optional:
+
+```python
+from hakiki.hooks import webhook
+
+Ledger("run.jsonl", key="hakiki.key", checkpoint_every=50,
+       on_checkpoint=webhook("https://audit.example.com/checkpoints",
+                             headers={"Authorization": "Bearer ..."}))
+```
+
+`on_checkpoint` takes any function that accepts the checkpoint as a dict. If it fails, the failure is recorded in the log and work continues. Pass `on_checkpoint_error="raise"` to stop instead. The hook runs while the ledger is locked, so keep it quick.
+
+Protection reaches the latest checkpoint held somewhere safe. Entries written after it can still be dropped unnoticed, and `verify` warns how many there are.
+
+## Keeping the key off the agent's machine
+
+By default the ledger signs with a key file the agent's process can read. To keep the key somewhere the agent cannot copy it, pass a signer instead: any object with `sign(message) -> bytes` and `public_key_bytes() -> bytes`, such as a wrapper around a KMS, an HSM or a separate signing process.
+
+```python
+class KmsSigner:
+    def sign(self, message: bytes) -> bytes: ...          # returns a 64-byte Ed25519 signature
+    def public_key_bytes(self) -> bytes: ...              # the raw 32-byte public key
+
+ledger = Ledger("run.jsonl", key=KmsSigner())
+```
+
+The ledger checks the signer when it opens, by signing a random message and verifying it against the public key the signer reports. If signing fails later, nothing is written and the tool does not run. Signatures are still Ed25519, so verification is unchanged. A signer stops the key being copied. It cannot stop a compromised agent asking the signer to sign false entries while it runs: see the [threat model](https://github.com/ignotia22/hakiki/blob/main/docs/THREAT_MODEL.md).
 
 ## Reports
 
@@ -214,27 +266,28 @@ Each event is one line of JSON. This is the entry behind the privacy example abo
 - **Signature.** `sig` is Ed25519 over the hex `hash`. `key_id` is a 16-character fingerprint of the public key, for display only.
 - **Verification.** `verify` checks `seq`, `prev_hash`, `hash` and `sig` for every entry against the public key you pass in. It never trusts a key stored in the log. Checkpoints are signed over their own canonical JSON and checked the same way.
 - **Verdict.** TAMPERED if any entry or checkpoint fails, or if a checkpoint's entry exists but is not the one it recorded. Otherwise INCOMPLETE if the log is empty or shorter than a checkpoint recorded. Otherwise INTACT. No file content makes `verify` or `report` raise: anything that cannot be checked counts as TAMPERED.
-- **Writes.** Appends happen under a lock and are flushed and synced to disk before the call returns. Before each append the ledger checks that the file is the size it left it, and raises `LogChangedError` if something else has written to it. Reopening a log continues its chain.
+- **Warnings.** `verify` also reports things that do not change the verdict: a timestamp earlier than the one before it, a timestamp that cannot be read, and entries written after the last checkpoint. The CLI prints them and reports list them.
+- **Writes.** Appends happen under a lock and are flushed and synced to disk before the call returns. Before each append the ledger checks that the file is the size it left it, and raises `LogChangedError` if something else has written to it. Reopening a log continues its chain. `Ledger(..., verify_on_open=True)` verifies the existing log, with its checkpoints file if there is one, and refuses to continue one that is not INTACT.
 
-The core lives in [`ledger.py`](https://github.com/ignotia22/hakiki/blob/main/src/hakiki/ledger.py), [`verify.py`](https://github.com/ignotia22/hakiki/blob/main/src/hakiki/verify.py), [`checkpoint.py`](https://github.com/ignotia22/hakiki/blob/main/src/hakiki/checkpoint.py) and [`entry.py`](https://github.com/ignotia22/hakiki/blob/main/src/hakiki/entry.py).
+The full format, precise enough to write a verifier in another language, is in [`docs/FORMAT.md`](https://github.com/ignotia22/hakiki/blob/main/docs/FORMAT.md). The core lives in [`ledger.py`](https://github.com/ignotia22/hakiki/blob/main/src/hakiki/ledger.py), [`verify.py`](https://github.com/ignotia22/hakiki/blob/main/src/hakiki/verify.py), [`checkpoint.py`](https://github.com/ignotia22/hakiki/blob/main/src/hakiki/checkpoint.py) and [`entry.py`](https://github.com/ignotia22/hakiki/blob/main/src/hakiki/entry.py).
 
 ## Limitations
 
 Hakiki shows that a log was not changed by anyone without the signing key after it was written. It does not show that the log is complete or true.
 
 - **No checkpoint, no truncation detection.** Without a checkpoint kept out of the operator's reach, entries deleted from the end go unnoticed.
-- **The key holder can rewrite history.** The ledger signs inside the agent's process, so it needs the private key there. Whoever controls that machine can forge new entries, or rewrite the log back to the latest checkpoint they cannot reach. Keep the key out of the agent's working directory, prompts and tools.
+- **The key holder can rewrite history.** With a key file, whoever controls the agent's machine can forge new entries, or rewrite the log back to the latest checkpoint they cannot reach. A signer keeps the key off the machine, but a compromised agent can still have false entries signed while it runs.
 - **It only sees what it wraps.** Actions taken outside `@ledger.tool`, `ledger.call` or the integrations are not recorded.
-- **Timestamps come from the local clock** and are not independently certified.
+- **Timestamps come from the local clock** and are not independently certified. `verify` warns when they go backwards, but cannot prove when anything happened.
 - **Hashes are not encryption.** A hash of a guessable value, such as "yes", a small amount or an email address from a known list, can be found by trying candidates. Summaries reveal types, lengths and top-level dictionary keys. Redacted keys are dropped before hashing, so the hash does not cover them.
 - **Approvers are not authenticated.** Names, reasons and notes are stored as your code supplies them.
 - **One writer per log file.** Threads sharing one `Ledger` are safe. A second `Ledger` on the same file, in the same process or another, gets `LogChangedError` on its next write once the first has written. Two writers that append at the very same moment can still each add one entry before both are stopped, and that log then reports TAMPERED.
-- **No async or generator tools yet.** Their work has not happened by the time they return, so they cannot be recorded truthfully. Decorating an async function, a generator or an async generator raises `TypeError`. A tool that returns an awaitable is recorded as a `tool_error` and raises `TypeError`. A plain function that returns a generator object is not caught: it is logged as finished before the generator runs.
+- **Streams are recorded by count and hash.** A generator's items are not captured one by one, even in full mode. A plain (non-generator) function that returns a generator object is logged as finished before the generator runs. A plain function that returns an awaitable is recorded as an error: use an async tool or `ledger.acall`.
+- **Grants live in memory.** A grant from `ledger.approve` can only be used by the same `Ledger` object that recorded it.
 - **`redact` only removes dictionary keys.** See Privacy above.
 - **Values that are not JSON** are captured with `repr()`, so their hashes may not be reproducible elsewhere. The `self` and `cls` arguments of methods are left out for that reason.
 - **Characters UTF-8 cannot encode** (lone surrogates, which a bad escape in model output can produce) are stored in Python's `backslashreplace` form, for example the six characters `\ud800`. Hashes are taken over that form, so they stay reproducible.
-- **A clock that goes backwards is not flagged.** `verify` does not compare timestamps between entries.
-- **Reopening a log does not verify it.** `Ledger` reads only the last line, so it carries on writing after a log that was already tampered with.
+- **Reopening a log does not verify it by default.** `Ledger` reads only the last line unless you pass `verify_on_open=True`, because verifying reads the whole file.
 - **A crash mid-write** can leave a partial last line. `verify` then reports TAMPERED, and the ledger refuses to append.
 
 ## When Hakiki isn't the right tool
@@ -243,19 +296,15 @@ Hakiki is a tamper-evident record and nothing more. If you need to replay agent 
 
 ## Roadmap
 
-Planned for 0.2:
+- **0.2.1:** a LangChain adapter, installed with `pip install hakiki[langchain]`
+- **0.3:** RFC 3161 trusted timestamps for entries and checkpoints, installed with `pip install hakiki[timestamps]`
+- **Later:**
+  - adapters for CrewAI and MCP
+  - a signer that refuses anything that does not extend the chain
+  - EU AI Act and ISO 42001 mapping in reports
+  - a hosted checkpoint service
 
-- Async tool support, including generators and async generators
-- Approval linking: `ledger.approve` returns an ID that a later tool call can reference, so a sign-off and the action it allowed appear as one row
-- Non-fatal warnings from `verify`, starting with timestamps that go backwards
-- An opt-in `verify_on_open=True`, so a ledger refuses to continue a log that does not verify
-
-Later:
-
-- RFC 3161 trusted timestamps for entries and checkpoints
-- Adapters for LangChain, CrewAI and MCP
-- EU AI Act and ISO 42001 mapping in reports
-- A hosted checkpoint service, so checkpoints sit out of the operator's reach by default
+The base install stays at one dependency. Optional features come as extras.
 
 ## Contributing
 
