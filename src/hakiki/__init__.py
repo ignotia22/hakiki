@@ -7,6 +7,7 @@ who approved each action.
 from ._version import __version__
 from .checkpoint import make_checkpoint, read_checkpoints
 from .keys import (
+    Signer,
     generate_keypair,
     key_id,
     load_private_key,
@@ -23,6 +24,7 @@ __all__ = [
     "ApprovalRejected",
     "LogChangedError",
     "generate_keypair",
+    "Signer",
     "verify",
     "VerifyResult",
     "INTACT",

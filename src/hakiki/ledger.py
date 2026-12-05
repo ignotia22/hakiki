@@ -26,7 +26,7 @@ from .entry import (
     sign_entry,
     utc_now,
 )
-from .keys import as_private_key, key_id
+from .keys import as_signer, key_id, signer_public_key
 
 _MAX_DEPTH = 32
 
@@ -99,8 +99,9 @@ class Ledger:
             if checkpoint_path is None:
                 raise ValueError("checkpoint_every needs a checkpoint_path")
         self.path = Path(path)
-        self._key = as_private_key(key)
-        self.key_id = key_id(self._key.public_key())
+        self._key = as_signer(key)
+        self.public_key = signer_public_key(self._key)
+        self.key_id = key_id(self.public_key)
         self.agent, self.model, self.actor = agent, model, actor
         self.capture = capture
         self.redact = {str(k).lower() for k in redact}

@@ -11,13 +11,16 @@ import os
 from cryptography.exceptions import InvalidSignature
 
 from .entry import FORMAT_VERSION, canonical, parse_json_line, utc_now
-from .keys import key_id
+from .keys import key_id, signer_public_key
 
 CHECKPOINT_FIELDS = ("v", "log_id", "seq", "head_hash", "count", "ts", "key_id", "sig")
 
 
 def make_checkpoint(log_id: str, seq: int, head_hash: str, private_key) -> dict:
-    """Return a signed checkpoint for a log whose last entry is ``seq``."""
+    """Return a signed checkpoint for a log whose last entry is ``seq``.
+
+    ``private_key`` is an Ed25519 private key or a :class:`~hakiki.keys.Signer`.
+    """
     cp = {
         "v": FORMAT_VERSION,
         "log_id": log_id,
@@ -25,7 +28,7 @@ def make_checkpoint(log_id: str, seq: int, head_hash: str, private_key) -> dict:
         "head_hash": head_hash,
         "count": seq + 1,
         "ts": utc_now(),
-        "key_id": key_id(private_key.public_key()),
+        "key_id": key_id(signer_public_key(private_key)),
     }
     cp["sig"] = private_key.sign(canonical(cp)).hex()
     return cp
