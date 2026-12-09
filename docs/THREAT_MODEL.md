@@ -68,8 +68,18 @@ A stricter signer that refuses anything that does not extend the chain, and so w
 Most of the strong guarantees above depend on a checkpoint stored somewhere the operator cannot edit. In practice:
 
 - send checkpoints off the machine as they are made, with `on_checkpoint` and `hakiki.hooks.webhook`
+- call `ledger.close()` when a run ends, so the final checkpoint is written and sent
 - or commit them to a repository the operator cannot rewrite, or email them to the client
 - checkpoint often: entries after the latest checkpoint held elsewhere can be dropped without detection, and `verify` warns how many there are
+
+### Checkpoints that are still waiting to be sent
+
+Hooks deliver checkpoints from a background thread, so that a slow receiver never holds up the agent. This leaves a short window:
+
+- A checkpoint that has been made but not yet delivered is **lost if the process dies**, or exits without `ledger.close()`. It is still in the local checkpoints file if one is set, but that file is within the operator's reach.
+- An attacker who can kill the process, or block the network, can therefore stop recent checkpoints from leaving the machine. They cannot remove checkpoints that were already delivered.
+- A failed delivery is recorded in the log, and `close()` reports checkpoints that did not go.
+- `verify` still warns how many entries come after the last checkpoint it is given. If the checkpoints held elsewhere stop short of the end of the log, that warning shows the gap.
 
 ## Reporting a vulnerability
 

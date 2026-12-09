@@ -17,6 +17,7 @@ def test_hook_receives_every_checkpoint(keys, log_path, tmp_path):
     for i in range(4):
         ledger.note(i)
     ledger.checkpoint()
+    assert ledger.close() == []
     assert seen == read_checkpoints(cps)
     assert len(seen) == 3
     assert verify(log_path, keys[1], cps).status == INTACT
@@ -28,6 +29,7 @@ def test_hook_without_a_checkpoints_file(keys, log_path, tmp_path):
     ledger = Ledger(log_path, keys[0], checkpoint_every=3, on_checkpoint=lambda cp: append_checkpoint(cp, delivered))
     for i in range(6):
         ledger.note(i)
+    ledger.close()
     assert len(read_checkpoints(delivered)) == 2
     assert verify(log_path, keys[1], delivered).status == INTACT
 
@@ -44,17 +46,13 @@ def test_failing_hook_is_recorded_and_work_continues(keys, log_path, tmp_path):
     ledger = Ledger(log_path, keys[0], checkpoint_every=1, checkpoint_path=tmp_path / "c.jsonl", on_checkpoint=broken)
     ledger.note("a")
     ledger.note("b")
+    assert len(ledger.close()) >= 2
     result = verify(log_path, keys[1], tmp_path / "c.jsonl")
     assert result.status == INTACT
-    types = [e["type"] for e in result.entries]
-    assert types == ["note", "checkpoint", "note", "note", "checkpoint", "note"]
-    failure = result.entries[2]["data"]
-    assert failure == {
-        "message": "checkpoint hook failed",
-        "event": "checkpoint_hook_failed",
-        "error": "ConnectionError",
-        "checkpoint_seq": 0,
-    }
+    assert [e["data"]["message"] for e in result.entries if e["type"] == "note"][:1] == ["a"]
+    failed = sorted(e["data"]["checkpoint_seq"] for e in result.entries
+                    if e["data"].get("event") == "checkpoint_hook_failed")
+    assert failed[0] == 0 and len(failed) >= 2
     assert b"secret" not in log_path.read_bytes()  # the exception text is not stored
 
 
@@ -66,8 +64,9 @@ def test_failing_hook_can_raise(keys, log_path, tmp_path):
 
     ledger = Ledger(log_path, keys[0], checkpoint_path=cps, on_checkpoint=broken, on_checkpoint_error="raise")
     ledger.note("a")
+    ledger.checkpoint()
     with pytest.raises(CheckpointHookError) as info:
-        ledger.checkpoint()
+        ledger.close()
     assert isinstance(info.value.__cause__, ConnectionError)
     assert len(read_checkpoints(cps)) == 1  # the checkpoint itself was still written
     assert verify(log_path, keys[1], cps).status == INTACT
@@ -111,6 +110,7 @@ def test_webhook_posts_each_checkpoint(keys, log_path, receiver):
     ledger = Ledger(log_path, keys[0], checkpoint_every=2, on_checkpoint=hook)
     for i in range(4):
         ledger.note(i)
+    assert ledger.close() == []
     assert len(handler.received) == 2
     headers, body = handler.received[0]
     assert headers["Content-Type"] == "application/json"
@@ -125,6 +125,7 @@ def test_webhook_error_status_is_a_failure(keys, log_path, receiver):
     ledger = Ledger(log_path, keys[0], on_checkpoint=webhook(url))
     ledger.note("a")
     ledger.checkpoint()
+    assert len(ledger.close()) == 1
     entries = verify(log_path, keys[1]).entries
     assert entries[-1]["data"]["event"] == "checkpoint_hook_failed"
     assert entries[-1]["data"]["error"] == "HTTPError"

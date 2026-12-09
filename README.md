@@ -63,7 +63,7 @@ Case 3 is a miss. Deleting entries from the end leaves a valid chain, so a hash 
 
 **For agent builders.** Create a `Ledger` and decorate your tools. There is no daemon, proxy or server to run. CI tests every push on Python 3.10 to 3.13 on Linux, macOS and Windows.
 
-**For engineers.** The package is 2,031 lines (`wc -l src/hakiki/*.py`) and depends only on `cryptography`. It uses SHA-256, Ed25519 and canonical JSON. The test suite attacks the log with edits, deletions, reordering, insertions, forged signatures, wrong keys, truncation, rewritten history and tampered checkpoints, and a fuzz test applies 600 random mutations to a valid log. One test documents the attack it misses without a checkpoint. The format is specified in [`docs/FORMAT.md`](https://github.com/ignotia22/hakiki/blob/main/docs/FORMAT.md), with test vectors and a second verifier written from the spec alone, and [`docs/THREAT_MODEL.md`](https://github.com/ignotia22/hakiki/blob/main/docs/THREAT_MODEL.md) says which attacks it stops.
+**For engineers.** The package is 2,133 lines (`wc -l src/hakiki/*.py`) and depends only on `cryptography`. It uses SHA-256, Ed25519 and canonical JSON. The test suite attacks the log with edits, deletions, reordering, insertions, forged signatures, wrong keys, truncation, rewritten history and tampered checkpoints, and a fuzz test applies 600 random mutations to a valid log. One test documents the attack it misses without a checkpoint. The format is specified in [`docs/FORMAT.md`](https://github.com/ignotia22/hakiki/blob/main/docs/FORMAT.md), with test vectors and a second verifier written from the spec alone, and [`docs/THREAT_MODEL.md`](https://github.com/ignotia22/hakiki/blob/main/docs/THREAT_MODEL.md) says which attacks it stops.
 
 ## Quickstart
 
@@ -221,7 +221,19 @@ Ledger("run.jsonl", key="hakiki.key", checkpoint_every=50,
                              headers={"Authorization": "Bearer ..."}))
 ```
 
-`on_checkpoint` takes any function that accepts the checkpoint as a dict. If it fails, the failure is recorded in the log and work continues. Pass `on_checkpoint_error="raise"` to stop instead. The hook runs while the ledger is locked, so keep it quick.
+`on_checkpoint` takes any function that accepts the checkpoint as a dict. The hook runs on a background thread, one checkpoint at a time and in order, so a slow or failing hook never holds up a tool call or an event loop. The thread exists only while checkpoints are waiting to be sent.
+
+If a delivery fails, the failure is recorded in the log and work continues. With `on_checkpoint_error="raise"`, the failure is still recorded, and the next call on that ledger raises `CheckpointHookError` before it writes anything or runs a tool.
+
+Call `ledger.close()` when a run or a call ends, or use `with`:
+
+```python
+with Ledger("call-1234.jsonl", key="hakiki.key", on_checkpoint=webhook(url)) as ledger:
+    ...                            # the run
+# on exit: a final checkpoint is written, and close waits for deliveries
+```
+
+`close()` writes a final checkpoint if a checkpoint path or hook is set, waits up to `timeout` seconds (10 by default) for deliveries, and returns the checkpoints that did not go. After it, writes raise `ValueError`, and closing twice is safe. Long-running agents should close each ledger when its run or call ends. Without `close()`, checkpoints still waiting to be sent are lost when the process exits.
 
 Protection reaches the latest checkpoint held somewhere safe. Entries written after it can still be dropped unnoticed, and `verify` warns how many there are.
 
@@ -281,6 +293,8 @@ Hakiki shows that a log was not changed by anyone without the signing key after 
 - **Timestamps come from the local clock** and are not independently certified. `verify` warns when they go backwards, but cannot prove when anything happened.
 - **Hashes are not encryption.** A hash of a guessable value, such as "yes", a small amount or an email address from a known list, can be found by trying candidates. Summaries reveal types, lengths and top-level dictionary keys. Redacted keys are dropped before hashing, so the hash does not cover them.
 - **Approvers are not authenticated.** Names, reasons and notes are stored as your code supplies them.
+- **Checkpoints are sent in the background.** A checkpoint that is still waiting for the hook is lost if the process dies or exits without `ledger.close()`. The local checkpoints file, if you set one, is written before the tool call returns. `verify` warns about entries after the last checkpoint it is given.
+- **Log writes are synchronous.** Each entry is written and synced to disk on the calling thread, which normally takes a millisecond or two. Only hook delivery is moved to the background.
 - **One writer per log file.** Threads sharing one `Ledger` are safe. A second `Ledger` on the same file, in the same process or another, gets `LogChangedError` on its next write once the first has written. Two writers that append at the very same moment can still each add one entry before both are stopped, and that log then reports TAMPERED.
 - **Streams are recorded by count and hash.** A generator's items are not captured one by one, even in full mode. A plain (non-generator) function that returns a generator object is logged as finished before the generator runs. A plain function that returns an awaitable is recorded as an error: use an async tool or `ledger.acall`.
 - **Grants live in memory.** A grant from `ledger.approve` can only be used by the same `Ledger` object that recorded it.

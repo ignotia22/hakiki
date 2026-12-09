@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import contextvars
 import functools
@@ -149,7 +150,14 @@ class Ledger:
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
         self._lock = threading.RLock()
         self._since_checkpoint = 0
-        self._in_hook = False
+        self._checkpointed_seq = -1  # the last entry covered by a checkpoint, or the checkpoint entry itself
+        self._closed = False
+        # Checkpoints waiting for the hook, delivered in order by a background worker.
+        self._delivery_lock = threading.Lock()
+        self._pending: collections.deque = collections.deque()
+        self._worker: threading.Thread | None = None
+        self._undelivered: list = []
+        self._hook_errors: list = []
 
         if verify_on_open and _file_size(self.path) > 0:
             self._verify_existing()
@@ -178,8 +186,23 @@ class Ledger:
                 "refusing to append. Use one Ledger per log file."
             )
 
+    def _in_worker(self) -> bool:
+        return threading.current_thread() is self._worker
+
+    def _check_usable(self) -> None:
+        """Called at the start of each public write: refuse a closed ledger, surface hook failures."""
+        if self._in_worker():
+            return
+        if self._closed:
+            raise ValueError("this ledger is closed")
+        if self._hook_errors:
+            exc = self._hook_errors.pop(0)
+            raise CheckpointHookError(f"a checkpoint could not be delivered: {type(exc).__name__}") from exc
+
     def _append(self, type_: str, data: Any, approval: dict | None = None, *, count: bool = True) -> dict:
         with self._lock:
+            if self._closed and not self._in_worker():
+                raise ValueError("this ledger is closed")
             self._check_unchanged()
             entry: dict = {
                 "v": FORMAT_VERSION,
@@ -208,7 +231,7 @@ class Ledger:
                 os.fsync(f.fileno())
             self._size += len(line)
             self._seq, self._head = entry["seq"], entry["hash"]
-            if count and type_ != "checkpoint" and self.checkpoint_every and not self._in_hook:
+            if count and type_ != "checkpoint" and self.checkpoint_every and not self._in_worker():
                 self._since_checkpoint += 1
                 if self._since_checkpoint >= self.checkpoint_every:
                     self.checkpoint()
@@ -216,6 +239,7 @@ class Ledger:
 
     def note(self, message: Any) -> dict:
         """Record a free-form note. Notes are stored as given (they are not hashed)."""
+        self._check_usable()
         return self._append("note", {"message": _clean(message, self.redact)})
 
     def approve(
@@ -233,6 +257,7 @@ class Ledger:
         The returned grant can authorise up to ``uses`` later tool calls, of
         ``tool`` only if it is given. See :meth:`using`.
         """
+        self._check_usable()
         if not isinstance(uses, int) or isinstance(uses, bool) or uses < 1:
             raise ValueError("uses must be a positive integer")
         decision = Approval(status=status, by=by, reason=reason)
@@ -296,7 +321,14 @@ class Ledger:
             raise ApprovalRejected(tool_name, refusal)
 
     def checkpoint(self, path=None) -> dict:
-        """Write a signed checkpoint of the current head and pass it to the hook, if any."""
+        """Write a signed checkpoint of the current head and queue it for the hook, if any.
+
+        The hook runs on a background thread, so this returns without waiting for it.
+        """
+        self._check_usable()
+        return self._checkpoint(path)
+
+    def _checkpoint(self, path=None) -> dict:
         path = Path(path) if path is not None else self.checkpoint_path
         if path is None and self.on_checkpoint is None:
             raise ValueError("no checkpoint path or hook: pass a path here, or checkpoint_path or on_checkpoint")
@@ -312,27 +344,95 @@ class Ledger:
                 "checkpoint",
                 {"seq": cp["seq"], "head_hash": cp["head_hash"], "file": path.name if path else None},
             )
+            self._checkpointed_seq = self._seq
             if self.on_checkpoint is not None:
-                self._run_hook(cp)
+                self._enqueue(cp)
             return cp
 
-    def _run_hook(self, cp: dict) -> None:
-        """Call the checkpoint hook; record or raise its failure. Called with the lock held."""
-        self._in_hook = True
-        try:
-            self.on_checkpoint(dict(cp))  # type: ignore[misc]
-        except Exception as exc:
+    # -- checkpoint delivery ----------------------------------------------
+    # The hook never runs on the caller's thread: a slow or failing hook must
+    # not hold up a tool call or an event loop. A daemon worker delivers the
+    # queue in order and exits as soon as it is empty.
+
+    def _enqueue(self, cp: dict) -> None:
+        with self._delivery_lock:
+            self._pending.append(cp)
+            if self._worker is None:
+                self._worker = threading.Thread(target=self._deliver, name="hakiki-checkpoints", daemon=True)
+                self._worker.start()
+
+    def _deliver(self) -> None:
+        while True:
+            with self._delivery_lock:
+                if not self._pending:
+                    self._worker = None
+                    return
+                cp = self._pending[0]
+            try:
+                self.on_checkpoint(dict(cp))  # type: ignore[misc]
+            except Exception as exc:
+                self._delivery_failed(cp, exc)
+            with self._delivery_lock:
+                self._pending.popleft()
+
+    def _delivery_failed(self, cp: dict, exc: Exception) -> None:
+        failure = {
+            "message": "checkpoint hook failed",
+            "event": "checkpoint_hook_failed",
+            "error": type(exc).__name__,  # not the message, which may hold a URL or token
+            "checkpoint_seq": cp["seq"],
+        }
+        with self._lock:
+            self._undelivered.append(cp)
             if self.on_checkpoint_error == "raise":
-                raise CheckpointHookError(f"checkpoint hook failed: {type(exc).__name__}") from exc
-            failure = {
-                "message": "checkpoint hook failed",
-                "event": "checkpoint_hook_failed",
-                "error": type(exc).__name__,  # not the message, which may hold a URL or token
-                "checkpoint_seq": cp["seq"],
-            }
-            self._append("note", failure, count=False)
-        finally:
-            self._in_hook = False
+                self._hook_errors.append(exc)
+            try:
+                self._append("note", failure, count=False)
+            except Exception as write_error:  # the log itself cannot be written: keep the failure for close()
+                self._hook_errors.append(write_error)
+
+    def close(self, timeout: float = 10.0) -> list:
+        """Finish the log: write a final checkpoint and wait for checkpoints to be delivered.
+
+        A final checkpoint is written if a checkpoint path or hook is set and
+        entries were written since the last one. Then this waits up to
+        ``timeout`` seconds for the hook to receive every queued checkpoint and
+        returns the checkpoints that did not go, an empty list when all went.
+        With ``on_checkpoint_error="raise"`` it raises instead. After close,
+        writes raise ``ValueError``. Closing twice is safe.
+        """
+        with self._lock:
+            if self._closed:
+                return list(self._undelivered)
+            has_target = self.checkpoint_path is not None or self.on_checkpoint is not None
+            try:
+                if has_target and self._seq > self._checkpointed_seq:
+                    self._checkpoint()
+            finally:
+                self._closed = True
+        worker = self._worker
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout)
+        with self._delivery_lock:
+            waiting = list(self._pending)
+        with self._lock:
+            self._undelivered.extend(cp for cp in waiting if cp not in self._undelivered)
+            undelivered, errors = list(self._undelivered), list(self._hook_errors)
+            self._hook_errors.clear()
+        if undelivered and (self.on_checkpoint_error == "raise" or errors):
+            cause = errors[0] if errors else None
+            raise CheckpointHookError(f"{len(undelivered)} checkpoint(s) could not be delivered") from cause
+        return undelivered
+
+    def __enter__(self) -> Ledger:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is None:
+            self.close()
+            return
+        with contextlib.suppress(Exception):  # never hide the exception that ended the block
+            self.close()
 
     # -- tools -----------------------------------------------------------
 
@@ -526,6 +626,7 @@ class Ledger:
 
         An explicit grant from :meth:`approve` stands in for the approver.
         """
+        self._check_usable()
         if grant is not None:
             return self._use_grant(tool_name, args, grant)
         approved_by, requires_approval, approver = opts
@@ -541,6 +642,7 @@ class Ledger:
         return self._decide(tool_name, args, decision, None)
 
     async def _aauthorise(self, tool_name, args, opts, grant=None) -> dict | None:
+        self._check_usable()
         if grant is not None:
             return self._use_grant(tool_name, args, grant)
         approved_by, requires_approval, approver = opts

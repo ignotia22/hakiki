@@ -120,6 +120,7 @@ def test_new_logs_use_only_the_version_1_format(tmp_path):
         ledger.call("other", lambda: None, approval=grant)
     ledger.call("pay", lambda: None, requires_approval=True, approver=lambda t, a: Approval("approved", "p"))
     ledger.checkpoint()
+    ledger.close()
 
     for line in log.read_bytes().splitlines():
         entry = json.loads(line)

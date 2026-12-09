@@ -1,8 +1,8 @@
 """Checkpoint hooks: send each checkpoint somewhere the agent's operator cannot edit.
 
 Pass a hook to ``Ledger(on_checkpoint=...)``. It is called with each
-checkpoint as a dict, while the ledger is locked, so keep it quick or hand
-the work to a queue.
+checkpoint as a dict, in order, on a background thread, so a slow hook never
+holds up a tool call. Call ``ledger.close()`` to wait for deliveries.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ def webhook(url: str, *, headers: Mapping[str, str] | None = None, timeout: floa
     """A hook that POSTs each checkpoint as JSON to ``url``.
 
     Any network error or non-2xx response raises, so the ledger records the
-    failure (or raises, with ``on_checkpoint_error="raise"``).
+    failure (and raises on its next call, with ``on_checkpoint_error="raise"``).
     """
     if not url.startswith(("https://", "http://")):
         raise ValueError("webhook needs an http:// or https:// URL")

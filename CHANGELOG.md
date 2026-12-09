@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.2.0] - 2026-12-05
+## [0.2.0] - 2026-12-09
 
 Async agents, keys kept off the agent's machine, checkpoints sent off the
 machine, and approvals linked to the calls they allow. The log format is
@@ -25,9 +25,15 @@ verify with 0.1.x.
   the key to verify against.
 - **Checkpoint hooks.** `Ledger(on_checkpoint=fn)` passes each checkpoint
   to `fn` as it is made, and `hakiki.hooks.webhook(url)` POSTs it as JSON.
-  With a hook, a local checkpoints file is optional. A failing hook is
-  recorded in the log, or raises `CheckpointHookError` with
-  `on_checkpoint_error="raise"`.
+  With a hook, a local checkpoints file is optional. Hooks run on a
+  background thread, in order, so a slow or failing hook never holds up a
+  tool call or an event loop. A failed delivery is recorded in the log.
+  With `on_checkpoint_error="raise"`, the next call on the ledger also
+  raises `CheckpointHookError`.
+- **`ledger.close()` and `with Ledger(...) as ledger:`.** Close writes a
+  final checkpoint if a checkpoint path or hook is set, waits for
+  deliveries up to a timeout and returns the checkpoints that did not go.
+  Writes after close raise `ValueError`. Closing twice is safe.
 - **Approval linking.** `ledger.approve()` returns an `ApprovalGrant` that
   authorises later calls through `ledger.call(..., approval=grant)` or
   `with ledger.using(grant):`. Grants are single use by default, take
