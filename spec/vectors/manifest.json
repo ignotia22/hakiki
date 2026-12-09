@@ -1,0 +1,124 @@
+[
+  {
+    "name": "valid",
+    "description": "Every entry and the checkpoint are genuine.",
+    "log": "logs/valid.jsonl",
+    "checkpoints": "checkpoints/valid.jsonl",
+    "expected": "INTACT",
+    "warnings": [
+      "2 entries come after the last checkpoint (entry 5), so deleting them would not be detected"
+    ]
+  },
+  {
+    "name": "valid_without_checkpoints",
+    "description": "The same log checked without checkpoints.",
+    "log": "logs/valid_without_checkpoints.jsonl",
+    "checkpoints": null,
+    "expected": "INTACT",
+    "warnings": []
+  },
+  {
+    "name": "edited_entry",
+    "description": "Entry 4's arguments were changed after signing.",
+    "log": "logs/edited_entry.jsonl",
+    "checkpoints": "checkpoints/edited_entry.jsonl",
+    "expected": "TAMPERED",
+    "warnings": [
+      "2 entries come after the last checkpoint (entry 5), so deleting them would not be detected"
+    ]
+  },
+  {
+    "name": "reordered",
+    "description": "Entries 4 and 5 swapped.",
+    "log": "logs/reordered.jsonl",
+    "checkpoints": null,
+    "expected": "TAMPERED",
+    "warnings": [
+      "entry 5: its time is earlier than entry 4's (the clock may have gone backwards)"
+    ]
+  },
+  {
+    "name": "deleted_middle",
+    "description": "Entry 3 removed.",
+    "log": "logs/deleted_middle.jsonl",
+    "checkpoints": null,
+    "expected": "TAMPERED",
+    "warnings": []
+  },
+  {
+    "name": "inserted_replay",
+    "description": "Entry 2 repeated as entry 3.",
+    "log": "logs/inserted_replay.jsonl",
+    "checkpoints": null,
+    "expected": "TAMPERED",
+    "warnings": []
+  },
+  {
+    "name": "truncated_without_checkpoint",
+    "description": "Last three entries removed. Without a checkpoint this cannot be detected: the expected verdict is INTACT.",
+    "log": "logs/truncated_without_checkpoint.jsonl",
+    "checkpoints": null,
+    "expected": "INTACT",
+    "warnings": []
+  },
+  {
+    "name": "truncated_with_checkpoint",
+    "description": "Cut back to 3 entries; the checkpoint recorded 5.",
+    "log": "logs/truncated_with_checkpoint.jsonl",
+    "checkpoints": "checkpoints/truncated_with_checkpoint.jsonl",
+    "expected": "INCOMPLETE",
+    "warnings": []
+  },
+  {
+    "name": "rewritten_after_checkpoint",
+    "description": "Entry 4's amount changed and the chain re-signed with the real key; entry 5 no longer matches the checkpoint.",
+    "log": "logs/rewritten_after_checkpoint.jsonl",
+    "checkpoints": "checkpoints/rewritten_after_checkpoint.jsonl",
+    "expected": "TAMPERED",
+    "warnings": [
+      "2 entries come after the last checkpoint (entry 5), so deleting them would not be detected"
+    ]
+  },
+  {
+    "name": "signed_by_other_key",
+    "description": "A complete, consistent log signed by a different key.",
+    "log": "logs/signed_by_other_key.jsonl",
+    "checkpoints": null,
+    "expected": "TAMPERED",
+    "warnings": []
+  },
+  {
+    "name": "forged_signature",
+    "description": "Entry 1 carries another key's signature.",
+    "log": "logs/forged_signature.jsonl",
+    "checkpoints": null,
+    "expected": "TAMPERED",
+    "warnings": []
+  },
+  {
+    "name": "tampered_checkpoint",
+    "description": "The checkpoint's seq and count were changed after signing.",
+    "log": "logs/tampered_checkpoint.jsonl",
+    "checkpoints": "checkpoints/tampered_checkpoint.jsonl",
+    "expected": "TAMPERED",
+    "warnings": []
+  },
+  {
+    "name": "empty_log",
+    "description": "No entries at all.",
+    "log": "logs/empty_log.jsonl",
+    "checkpoints": null,
+    "expected": "INCOMPLETE",
+    "warnings": []
+  },
+  {
+    "name": "clock_backwards",
+    "description": "Entry 4's time is earlier than entry 3's. A warning, not a verdict.",
+    "log": "logs/clock_backwards.jsonl",
+    "checkpoints": null,
+    "expected": "INTACT",
+    "warnings": [
+      "entry 4: its time is earlier than entry 3's (the clock may have gone backwards)"
+    ]
+  }
+]

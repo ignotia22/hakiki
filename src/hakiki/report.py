@@ -73,9 +73,14 @@ def _describe(e: dict) -> str:
     if t == "tool_call":
         return f"Called {tool}" + (f", approved by {a.get('by')}" if a.get("by") else "")
     if t == "tool_result":
+        stream = _dict(d.get("stream"))
+        if stream:
+            how = "stopped early" if stream.get("stopped_early") else "finished"
+            return f"{tool} {how} after {stream.get('items', '?')} items" + (f" in {d['ms']} ms" if "ms" in d else "")
         return f"{tool} finished" + (f" in {d['ms']} ms" if "ms" in d else "")
     if t == "tool_error":
-        return f"{tool} failed with {d.get('error', 'an error')}"
+        after = f" after {d['items']} items" if "items" in d else ""
+        return f"{tool} failed with {d.get('error', 'an error')}{after}"
     if t == "approval":
         what = d.get("action") or tool
         who = a.get("by") or "No one"
@@ -101,7 +106,7 @@ def _outcomes(entries: list):
         a = _dict(e.get("approval"))
         ref, call_seq = _seq({"seq": a.get("ref_seq")}), _seq({"seq": d.get("call_seq")})
         if e.get("type") == "tool_call" and ref is not None:
-            calls_by_approval.setdefault(ref, e)
+            calls_by_approval.setdefault(ref, []).append(e)
         if e.get("type") in ("tool_result", "tool_error") and call_seq is not None:
             results_by_call.setdefault(call_seq, e)
     call_seqs = [n for e in entries if e.get("type") == "tool_call" for n in [_seq(e)] if n is not None]
@@ -122,9 +127,16 @@ def _outcomes(entries: list):
         if "tool" in d:  # decided before a tool call
             if a.get("status") != "approved":
                 return "Blocked. No tool call recorded."
-            call = calls_by_approval.get(seq)
-            return of_call(call) if call else "No tool call recorded after this approval."
-        # recorded by hand with ledger.approve(): not linked to any tool call
+            linked = calls_by_approval.get(seq)
+            return of_call(linked[0]) if linked else "No tool call recorded after this approval."
+        # recorded by hand with ledger.approve(): linked to calls that used it, if any
+        linked = calls_by_approval.get(seq) if a.get("status") == "approved" else None
+        if linked and len(linked) == 1:
+            return of_call(linked[0])
+        if linked:
+            numbers = [_num(c) for c in linked]
+            listed = ", ".join(numbers[:-1]) + " and " + numbers[-1]
+            return f"Linked to {len(linked)} tool calls (entries {listed})."
         word = "approval" if a.get("status") == "approved" else "decision"
         if seq is not None and any(s > seq for s in call_seqs):
             return "Not linked to a tool call. See the timeline for later calls."
@@ -157,7 +169,7 @@ def build_report(result: VerifyResult, generated: datetime | None = None) -> dic
                 tools[tool]["blocked"] += 1
             approvals.append({
                 "when": _when(e.get("ts")),
-                "what": str(d.get("action") or tool),
+                "what": str(d.get("action") or tool) + (f" (for {d['for_tool']})" if d.get("for_tool") else ""),
                 "decision": str(a.get("status", "?")),
                 "by": str(a.get("by") or "—"),
                 "reason": str(a.get("reason") or ""),
@@ -176,6 +188,7 @@ def build_report(result: VerifyResult, generated: datetime | None = None) -> dic
         "verdict": result.status,
         "explanation": result.explanation,
         "problems": result.problems,
+        "warnings": list(result.warnings),
         "overview": [
             ("Agent", distinct("agent")),
             ("Model", distinct("model")),
@@ -206,6 +219,9 @@ def build_report(result: VerifyResult, generated: datetime | None = None) -> dic
 # -- Markdown ------------------------------------------------------------
 
 
+_WARNINGS_NOTE = "These do not change the verdict, but are worth a look."
+
+
 def _md_cell(s) -> str:
     s = str(s).replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -222,6 +238,9 @@ def render_markdown(result: VerifyResult) -> str:
     parts = ["# Hakiki report", f"## Verdict: {r['verdict']}", _md_cell(r["explanation"])]
     if r["problems"]:
         parts.append("**Problems found:**\n\n" + "\n".join(f"- {_md_cell(p)}" for p in r["problems"][:50]))
+    if r["warnings"]:
+        parts += ["## Warnings", _md_cell(_WARNINGS_NOTE)]
+        parts.append("\n".join(f"- {_md_cell(w)}" for w in r["warnings"][:50]))
     parts += ["## Overview", _md_table(["", ""], r["overview"])]
     parts.append("## What the agent did")
     parts.append(
@@ -310,6 +329,9 @@ def render_html(result: VerifyResult) -> str:
         out.append(f"<h2>Problems found</h2><ul>{items}</ul>")
         if more > 0:
             out.append(f'<p class="muted">…and {more} more.</p>')
+    if r["warnings"]:
+        items = "".join(f"<li>{e(w)}</li>" for w in r["warnings"][:50])
+        out.append(f'<h2>Warnings</h2><p class="muted">{e(_WARNINGS_NOTE)}</p><ul>{items}</ul>')
     out.append('<h2>Overview</h2><div class="wrap"><table class="overview"><tbody>')
     out += [
         f"<tr><th>{e(k)}</th><td{' class=mono' if k in _MONO else ''}>{e(v)}</td></tr>"

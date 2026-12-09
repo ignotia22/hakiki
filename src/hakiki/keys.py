@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
-from typing import Union
+from typing import Protocol, Union
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -85,3 +86,39 @@ def as_public_key(key) -> Ed25519PublicKey:
     if isinstance(key, (str, os.PathLike)):
         return load_public_key(key)
     raise TypeError("public_key must be an Ed25519PublicKey or a path to a PEM file")
+
+
+class Signer(Protocol):
+    """Anything that can sign for a ledger: a KMS or HSM client, or a separate process.
+
+    ``sign`` returns a 64-byte Ed25519 signature of ``message``.
+    ``public_key_bytes`` returns the raw 32-byte Ed25519 public key.
+    """
+
+    def sign(self, message: bytes) -> bytes: ...
+
+    def public_key_bytes(self) -> bytes: ...
+
+
+def signer_public_key(signer) -> Ed25519PublicKey:
+    """The public key of an Ed25519 private key or of a :class:`Signer`."""
+    if isinstance(signer, Ed25519PrivateKey):
+        return signer.public_key()
+    return Ed25519PublicKey.from_public_bytes(bytes(signer.public_key_bytes()))
+
+
+def as_signer(key):
+    """A private key, a path to a PEM file, or a checked :class:`Signer`."""
+    if isinstance(key, (Ed25519PrivateKey, str, os.PathLike)):
+        return as_private_key(key)
+    if not (callable(getattr(key, "sign", None)) and callable(getattr(key, "public_key_bytes", None))):
+        raise TypeError(
+            "key must be an Ed25519PrivateKey, a path to a PEM file, "
+            "or a signer with sign() and public_key_bytes()"
+        )
+    message = b"hakiki signer check " + os.urandom(16)
+    try:
+        signer_public_key(key).verify(key.sign(message), message)
+    except (InvalidSignature, TypeError, ValueError) as exc:
+        raise ValueError("the signer's signature does not verify against its public key") from exc
+    return key

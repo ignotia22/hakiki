@@ -7,6 +7,8 @@ dist/
 .venv/
 venv/
 *.jsonl
+!tests/fixtures/**/*.jsonl
+!spec/vectors/**/*.jsonl
 *.key
 *.pub
 hakiki-report.*

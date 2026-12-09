@@ -234,11 +234,9 @@ def test_tool_does_not_run_when_the_log_was_changed(keys, log_path):
 # -- tools that have not run when they return ----------------------------
 
 
-def test_generator_tools_are_refused(keys, log_path):
+def test_call_refuses_async_functions_and_generators(keys, log_path):
+    """ledger.call is synchronous: async work goes through ledger.acall or the decorator."""
     ledger = Ledger(log_path, keys[0])
-
-    def gen(n):
-        yield n
 
     async def agen(n):
         yield n
@@ -246,10 +244,8 @@ def test_generator_tools_are_refused(keys, log_path):
     async def coro(n):
         return n
 
-    for fn in (gen, agen, coro, functools.partial(gen, 1), functools.partial(coro, 1)):
-        with pytest.raises(TypeError, match="not supported"):
-            ledger.tool(fn)
-        with pytest.raises(TypeError, match="not supported"):
+    for fn in (agen, coro, functools.partial(coro, 1)):
+        with pytest.raises(TypeError, match="acall|decorator"):
             ledger.call("t", fn, {})
     assert not log_path.exists()
 

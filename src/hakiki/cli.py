@@ -99,6 +99,7 @@ def _print_result(result, as_json=False):
             "entries": len(result.entries),
             "checkpoints_checked": result.checkpoints_checked,
             "problems": result.problems,
+            "warnings": result.warnings,
         }, indent=2))
         return
     print(f"{result.status}: {result.explanation}")
@@ -106,6 +107,10 @@ def _print_result(result, as_json=False):
         print(f"  - {problem}")
     if len(result.problems) > 20:
         print(f"  ...and {len(result.problems) - 20} more")
+    for warning in result.warnings[:20]:
+        print(f"Warning: {warning}")
+    if len(result.warnings) > 20:
+        print(f"...and {len(result.warnings) - 20} more warnings")
 
 
 def cmd_verify(args) -> int:
